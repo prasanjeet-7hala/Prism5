@@ -106,6 +106,10 @@ static uint64_t lsfg_up(uint64_t v, uint64_t align) {
     return (v + align - 1u) & ~(align - 1u);
 }
 
+static int lsfg_dmem_alloc(OptiLsfg4 *s, uint64_t bytes, uint64_t align,
+                           uint64_t min_va, uint64_t max_va,
+                           void **va_out, int64_t *phys_out, uint8_t *owned);
+
 static const char *lsfg_reason_name_raw(OptiLsfg4Reason reason) {
     switch (reason) {
         case OPTI_LSFG4_OK:                  return "ok";
