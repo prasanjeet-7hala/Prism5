@@ -3263,7 +3263,9 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 const int gta_120 = p->cfg.gta_x3_cadence && safe_flip_mode == 0 &&
                     hz == 120u && max_gen == 2u && backlog <= 1u &&
                     source >= 36000u && source <= 44000u && pacer_verified_120(p);
-                if (hz >= 100u && max_gen > 0u && backlog < 3u) {
+                /* Keep burst catch-up unpaced: two queued frames must drain before
+                 * steady-state deadline spacing resumes. */
+                if (hz >= 100u && max_gen > 0u && backlog < 2u) {
                     const uint64_t eff_p = gta_90 ? vblank * 4u :
                         (gta_120 ? base_per :
                          ((p->smooth_period_ns != 0u) ? p->smooth_period_ns : base_per));
