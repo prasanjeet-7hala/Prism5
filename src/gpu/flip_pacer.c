@@ -3255,9 +3255,9 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     }
                 }
 
-                /* Deadline pacing at 120 Hz keeps generated and real flips evenly spaced,
-                 * including immediate-mode titles. 60 Hz VSYNC stays strictly 0 sleep so the
-                 * hardware FIFO spaces 16.68 ms / 16.68 ms natively. */
+                /* Deadline pacing at 120 Hz keeps generated and real flips evenly spaced
+                 * for VSYNC/VRR titles. Immediate-mode titles keep their native queue cadence;
+                 * sleeping before each generated flip can starve the game's next real submit. */
                 /* At 30 -> 90, one vblank per generated flip packs the two
                  * generated frames together and leaves a long final gap.
                  * Use the same absolute deadlines in either submission mode.
@@ -3276,7 +3276,8 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     source >= 36000u && source <= 44000u && pacer_verified_120(p);
                 /* Keep burst catch-up unpaced: two queued frames must drain before
                  * steady-state deadline spacing resumes. */
-                if (hz >= 100u && max_gen > 0u && backlog < 2u) {
+                if (hz >= 100u && (safe_flip_mode != 0 || gta_90 || gta_120) &&
+                    max_gen > 0u && backlog < 2u) {
                     const uint64_t eff_p = gta_90 ? vblank * 4u :
                         (gta_120 ? base_per :
                          ((p->smooth_period_ns != 0u) ? p->smooth_period_ns : base_per));
