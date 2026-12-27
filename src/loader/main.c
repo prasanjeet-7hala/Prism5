@@ -1519,6 +1519,9 @@ static void process_ipc_commands(OptiDaemon *d) {
 
 int main(int argc, char **argv) {
     static OptiDaemon  daemon;
+    static int32_t     rest_diag_pid = -1;
+    static uint32_t    rest_diag_proc = UINT32_MAX;
+    static uint32_t    rest_diag_power = UINT32_MAX;
     OptiLifecycleHooks lc_hooks;
     OptiWebUiCallbacks ui_cbs;
     char               log_path[640];
@@ -1773,6 +1776,26 @@ int main(int argc, char **argv) {
                                 (pstate == OPTI_PROC_SUSPENDED) ? 1 : 0,
                                 now_ms,
                                 (int)daemon.cfg.rest_mode_auto_pause);
+        if (daemon.lifecycle.attached_pid > 0 &&
+            (rest_diag_pid != daemon.lifecycle.attached_pid ||
+             rest_diag_proc != (uint32_t)pstate || rest_diag_power != rstate)) {
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "rest",
+                           "state sample pid=%d proc=%u power=%u info=0x%llx status=0x%llx open=0x%x seen=%u disabled=%u suspect=0x%llx ignored=0x%llx",
+                           (int)daemon.lifecycle.attached_pid, (unsigned)pstate, (unsigned)rstate,
+                           (unsigned long long)daemon.rest.last_info,
+                           (unsigned long long)daemon.rest.last_status,
+                           (unsigned)daemon.rest.open_mask, (unsigned)daemon.rest.seen_ok,
+                           (unsigned)daemon.rest.disabled_weird,
+                           (unsigned long long)daemon.rest.suspect_bits,
+                           (unsigned long long)daemon.rest.ignored_bits);
+            rest_diag_pid = daemon.lifecycle.attached_pid;
+            rest_diag_proc = (uint32_t)pstate;
+            rest_diag_power = rstate;
+        } else if (daemon.lifecycle.attached_pid <= 0) {
+            rest_diag_pid = -1;
+            rest_diag_proc = UINT32_MAX;
+            rest_diag_power = UINT32_MAX;
+        }
         if (daemon.lifecycle.attached_pid > 0 &&
             rstate == (uint32_t)OPTI_POWER_SUSPENDING) {
             daemon.early_diet_saw_rest_suspend = 1u;
