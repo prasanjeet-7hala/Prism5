@@ -3244,8 +3244,9 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     }
                 }
 
-                /* 120 Hz VSYNC/VRR inter-flip pacing (60 Hz VSYNC stays strictly 0 sleep so
-                 * hardware VSYNC FIFO spaces 16.68 ms / 16.68 ms natively!). */
+                /* Deadline pacing at 120 Hz keeps generated and real flips evenly spaced,
+                 * including immediate-mode titles. 60 Hz VSYNC stays strictly 0 sleep so the
+                 * hardware FIFO spaces 16.68 ms / 16.68 ms natively. */
                 /* At 30 -> 90, one vblank per generated flip packs the two
                  * generated frames together and leaves a long final gap.
                  * Use the same absolute deadlines in either submission mode.
@@ -3262,8 +3263,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 const int gta_120 = p->cfg.gta_x3_cadence && safe_flip_mode == 0 &&
                     hz == 120u && max_gen == 2u && backlog <= 1u &&
                     source >= 36000u && source <= 44000u && pacer_verified_120(p);
-                if (hz >= 100u && (safe_flip_mode != 0 || gta_90 || gta_120) &&
-                    max_gen > 0u && backlog < 3u) {
+                if (hz >= 100u && max_gen > 0u && backlog < 3u) {
                     const uint64_t eff_p = gta_90 ? vblank * 4u :
                         (gta_120 ? base_per :
                          ((p->smooth_period_ns != 0u) ? p->smooth_period_ns : base_per));
