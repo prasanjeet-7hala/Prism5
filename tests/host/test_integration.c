@@ -8661,7 +8661,7 @@ static OPTI_TEST_NOINLINE void test_pbz_pro_pssr_fsr4_report_sequence(void) {
     compat_flags = opti_compat_flags(&compat);
     assert(compat_flags == OPTI_BOOT_FLAG_NATIVE_PSSR);
     assert(!opti_compat_resolve(NULL, "PPSA34579", "01.304.642", OPTI_CONSOLE_BASE, "Auto", &compat));
-    assert(opti_compat_flags(&compat) == 0u);
+    assert(opti_compat_flags(&compat) == OPTI_BOOT_FLAG_SCALE_VIEW);
     assert(opti_profile_resolve_for_title("PPSA34579", NULL, &prof) == 0);
     assert(prof.preferred_adapter == (uint32_t)OPTI_ADAPTER_PSSR);
     assert(prof.fallback_adapter == (uint32_t)OPTI_ADAPTER_PROBE);
