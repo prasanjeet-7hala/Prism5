@@ -2036,19 +2036,11 @@ static int opti_append_status_json(OptiStrBuf            *sb,
                     (unsigned long long)tel.gpu.history_resets,
                     (unsigned long long)tel.gpu.vram_used_bytes);
     opti_sb_json_float(sb, vram_mib, 1);
-    opti_sb_appendf(sb, ",\"pm4_words_last_block\":%llu,\"pm4_blocks_inserted\":%llu,\"real_dispatches\":%llu,\"fg_flips_presented\":%llu,"
-                       "\"lsfg_diag\":{\"ready_misses\":%llu,\"inflight_rejects\":%llu,\"buffer_rejects\":%llu,"
-                       "\"recheck_rejects\":%llu,\"stage_successes\":%llu,\"build_defers\":%llu}},",
+    opti_sb_appendf(sb, ",\"pm4_words_last_block\":%llu,\"pm4_blocks_inserted\":%llu,\"real_dispatches\":%llu,\"fg_flips_presented\":%llu},",
                     (unsigned long long)tel.gpu.pm4_words_last_block,
                     (unsigned long long)(tel.gpu.pm4_blocks_inserted ? tel.gpu.pm4_blocks_inserted : tel.pm4_blocks_inserted),
                     (unsigned long long)tel.gpu.real_dispatches,
-                    (unsigned long long)(tel.gpu.fg_flips_presented ? tel.gpu.fg_flips_presented : tel.fg_flips_presented),
-                    (unsigned long long)tel.gpu.lsfg_ready_misses,
-                    (unsigned long long)tel.gpu.lsfg_inflight_rejects,
-                    (unsigned long long)tel.gpu.lsfg_buffer_rejects,
-                    (unsigned long long)tel.gpu.lsfg_recheck_rejects,
-                    (unsigned long long)tel.gpu.lsfg_stage_successes,
-                    (unsigned long long)tel.gpu.lsfg_build_defers);
+                    (unsigned long long)(tel.gpu.fg_flips_presented ? tel.gpu.fg_flips_presented : tel.fg_flips_presented));
 
     /* DRS object */
     opti_sb_append(sb, "\"drs\":{\"supported\":");

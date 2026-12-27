@@ -131,13 +131,6 @@ typedef struct OptiGpuStats {
     uint64_t pm4_blocks_inserted;     /* Total inline PM4 blocks copied into game DCB */
     uint64_t real_dispatches;         /* Real libps5vk GPU compute dispatches emitted */
     uint64_t fg_flips_presented;      /* Generated frames presented on HDMI by Flip Pacer */
-    /* LSFG swapchain handoff diagnostics, cumulative for the active pacer lifetime. */
-    uint64_t lsfg_ready_misses;
-    uint64_t lsfg_inflight_rejects;
-    uint64_t lsfg_buffer_rejects;
-    uint64_t lsfg_recheck_rejects;
-    uint64_t lsfg_stage_successes;
-    uint64_t lsfg_build_defers;
 } OptiGpuStats;
 
 /* =========================================================================

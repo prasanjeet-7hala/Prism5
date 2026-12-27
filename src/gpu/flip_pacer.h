@@ -268,12 +268,6 @@ typedef struct OptiFlipPacerStats {
     uint64_t busy_buf_waits;
     uint64_t pace_sleeps;
     uint64_t menu_bypasses;
-    uint64_t lsfg_ready_misses;
-    uint64_t lsfg_inflight_rejects;
-    uint64_t lsfg_buffer_rejects;
-    uint64_t lsfg_recheck_rejects;
-    uint64_t lsfg_stage_successes;
-    uint64_t lsfg_build_defers;
     char     detail[64];
 } OptiFlipPacerStats;
 
@@ -554,12 +548,6 @@ typedef struct OptiFlipPacer {
     volatile uint64_t   stat_flip_mode_clamps;
     volatile uint64_t   stat_busy_buf_waits;
     volatile uint64_t   stat_pace_sleeps;
-    volatile uint64_t   stat_lsfg_ready_misses;
-    volatile uint64_t   stat_lsfg_inflight_rejects;
-    volatile uint64_t   stat_lsfg_buffer_rejects;
-    volatile uint64_t   stat_lsfg_recheck_rejects;
-    volatile uint64_t   stat_lsfg_stage_successes;
-    volatile uint64_t   stat_lsfg_build_defers;
     /* 3D upscaler heartbeat for Pause/Options/Map menu FG auto-bypass (lock-free) */
     volatile uint64_t   scene_3d_seq;       /* Incremented on every 3D upscaler hook frame */
     volatile uint64_t   last_flip_3d_seq;   /* Render-thread snapshot of scene_3d_seq at last flip */
