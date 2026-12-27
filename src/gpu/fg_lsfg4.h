@@ -125,6 +125,13 @@ uint32_t   opti_lsfg4_max_adds(const OptiLsfg4 *s);
 uint64_t   opti_lsfg4_work_bytes(const OptiLsfg4 *s);
 uint64_t   opti_lsfg4_fixed_bytes(const OptiLsfg4 *s);
 uint32_t   opti_lsfg4_file_bytes(const OptiLsfg4 *s);
+/* Allocate a PS5-visible 64KB_R_X image for the LSFG input/output bridge.
+ * The graph pack and these images share one Direct Memory lifetime. */
+int        opti_lsfg4_alloc_tiled_image(OptiLsfg4 *s,
+                                        enum ng_format format,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        struct ng_image *image);
 void       opti_lsfg4_run_stats(const OptiLsfg4 *s, uint64_t *steps, uint64_t *restarts);
 
 /* One logical real frame can have several swapchain-buffer/scanout-rotation

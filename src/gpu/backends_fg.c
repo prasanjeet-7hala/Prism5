@@ -436,6 +436,8 @@ typedef struct OptiFgState {
     uint8_t           blit_ready;
     uint8_t           gen_out_ready;       /* 1 = lazy gen_out_img + motion/blit sets allocated */
     uint8_t           legacy_prev_ready;
+    uint8_t           lsfg_scale_ready;
+    uint8_t           lsfg_bridge_hdr;
     uint8_t           raw_bound[5];        /* 0..3 = raw_imgs[0..3], 4 = raw_scanout_img */
     volatile uint8_t  of_fg_active;        /* 1 = latest swapchain FG block uses standalone OF */
     uint32_t          active_raw_views;    /* Live bound FG raw views (MUST return to 0!) */
@@ -490,7 +492,10 @@ typedef struct OptiFgState {
     uint64_t          set_real_copy;       /* raw_imgs[1] -> raw_scanout_img (1:1 real-frame copy) */
     uint64_t          set_motion[2];       /* Lazy legacy sets (prev_imgs -> gen_out_img) */
     uint64_t          set_snap[2];         /* Lazy legacy sets (raw_imgs[1] -> prev_imgs) */
+    uint64_t          set_lsfg_down[2];    /* 4K real/older frame -> pack-sized tiled frame */
+    uint64_t          set_lsfg_up[2];      /* pack-sized generated frame -> 4K scanout */
     void             *cmd_bufs[OPTI_FG_CMD_SLOTS];
+    struct ng_image   lsfg_bridge[4];      /* older, newer, generated0, generated1 */
 } OptiFgState;
 
 static void fg_apply_gta_flags(OptiFgMotionPushConst *pc, const OptiFgState *st, const OptiConfig *cfg) {
@@ -995,6 +1000,63 @@ static int fg_init_vk(OptiFgState *st, const OptiBackendInitParams *p) {
     return 0;
 }
 
+/* LSFG's pack runs at its own frame size. These small raw-view pipelines turn
+ * swapchain frames into pack-sized tiled images, then scale generated images
+ * back into the game's registered scanout buffers. */
+static int fg_init_lsfg_scale_vk(OptiFgState *st, const OptiBackendInitParams *p) {
+    static const OptiVkBindingDesc binds[2] = {
+        { 0u, (uint32_t)OPTI_VK_BIND_SAMPLED_IMAGE },
+        { 1u, (uint32_t)OPTI_VK_BIND_STORAGE_IMAGE }
+    };
+    const uint32_t *spv = NULL;
+    size_t nspv = 0u;
+    OptiVkDescWrite wr[2];
+    uint32_t i;
+
+    if (!st || !p || !p->vk_ctx) return -1;
+    st->vk = (OptiVkContext *)p->vk_ctx;
+    if (!opti_vk_ctx_is_ready(st->vk) ||
+        !find_fg_spv("opti_fg_present_blit", &spv, &nspv) || !spv || nspv == 0u) {
+        st->vk = NULL;
+        return -1;
+    }
+    if (p->vram_budget_bytes > 0u) opti_vk_ctx_set_budget(st->vk, p->vram_budget_bytes);
+    for (i = 0u; i < 4u; ++i) {
+        if (opti_vk_create_image_2d(st->vk, 8u, 8u, (uint32_t)OPTI_VK_FMT_RGBA8,
+                                    1, 1, &st->raw_imgs[i]) != 0) goto fail;
+    }
+    if (opti_vk_create_image_2d(st->vk, 8u, 8u, (uint32_t)OPTI_VK_FMT_RGBA8,
+                                1, 0, &st->raw_scanout_img) != 0 ||
+        opti_vk_create_compute_pipe(st->vk, spv, nspv, binds, 2u,
+                                    (uint32_t)sizeof(OptiFgBlitPushConst), &st->pipe_blit) != 0 ||
+        opti_vk_alloc_cmd_bufs(st->vk, OPTI_FG_CMD_SLOTS, st->cmd_bufs) != 0 ||
+        opti_vk_create_desc_pool(st->vk, 8u, &st->desc_pool) != 0) goto fail;
+
+    memset(wr, 0, sizeof(wr));
+    wr[0].binding = 0u; wr[0].kind = (uint32_t)OPTI_VK_BIND_SAMPLED_IMAGE;
+    wr[1].binding = 1u; wr[1].kind = (uint32_t)OPTI_VK_BIND_STORAGE_IMAGE;
+    wr[0].img = &st->raw_imgs[0]; wr[1].img = &st->raw_imgs[2];
+    if (opti_vk_alloc_and_update_set(st->vk, st->desc_pool, &st->pipe_blit,
+                                     wr, 2u, &st->set_lsfg_down[0]) != 0) goto fail;
+    wr[0].img = &st->raw_imgs[1]; wr[1].img = &st->raw_imgs[3];
+    if (opti_vk_alloc_and_update_set(st->vk, st->desc_pool, &st->pipe_blit,
+                                     wr, 2u, &st->set_lsfg_down[1]) != 0) goto fail;
+    wr[0].img = &st->raw_imgs[0]; wr[1].img = &st->raw_scanout_img;
+    if (opti_vk_alloc_and_update_set(st->vk, st->desc_pool, &st->pipe_blit,
+                                     wr, 2u, &st->set_lsfg_up[0]) != 0) goto fail;
+    wr[0].img = &st->raw_imgs[1];
+    if (opti_vk_alloc_and_update_set(st->vk, st->desc_pool, &st->pipe_blit,
+                                     wr, 2u, &st->set_lsfg_up[1]) != 0) goto fail;
+    st->blit_ready = 1u;
+    st->lsfg_scale_ready = 1u;
+    st->real_vk_ready = 1u;
+    return 0;
+
+fail:
+    fg_destroy_vk(st);
+    return -1;
+}
+
 /* Lazily allocates prev_imgs[2] + legacy descriptor sets ONLY if legacy pre-tonemap API is invoked */
 static int fg_ensure_legacy_prev_vk(OptiFgState *st) {
     uint32_t par;
@@ -1196,9 +1258,72 @@ static int fg_lsfg_desc_to_image(const OptiGfx10Desc *d,
     return 0;
 }
 
+static void fg_lsfg_image_to_desc(const struct ng_image *image, OptiGfx10Desc *desc) {
+    if (!image || !desc) return;
+    memset(desc, 0, sizeof(*desc));
+    ng_desc_storage_image(desc->words, image);
+    desc->valid = 1u;
+}
+
+static uint32_t fg_lsfg_emit_scale(OptiFgState *st,
+                                   uint32_t slot,
+                                   const uint32_t *source_words,
+                                   uint32_t source_slot,
+                                   const uint32_t *target_words,
+                                   uint32_t target_slot,
+                                   uint64_t set,
+                                   uint32_t src_w,
+                                   uint32_t src_h,
+                                   uint32_t dst_w,
+                                   uint32_t dst_h,
+                                   uint32_t *dst_words,
+                                   uint32_t max_words,
+                                   uint64_t marker_va,
+                                   uint32_t marker_val) {
+    OptiFgBlitPushConst pc;
+    void *cb;
+    uint32_t *marker;
+    uint32_t words;
+
+    if (!st || !st->lsfg_scale_ready || !source_words || !target_words || !set ||
+        !dst_words || !max_words || src_w == 0u || src_h == 0u ||
+        dst_w == 0u || dst_h == 0u || source_slot >= 4u || target_slot >= 5u) return 0u;
+    cb = st->cmd_bufs[slot % OPTI_FG_CMD_SLOTS];
+    if (!cb) return 0u;
+    fg_clear_all_raw_views(st);
+    if (opti_vk_cmd_begin(st->vk, cb) != 0) {
+        fg_clear_all_raw_views(st);
+        return 0u;
+    }
+    fg_set_raw_slot(st, source_slot, source_words);
+    fg_set_raw_slot(st, target_slot, target_words);
+    memset(&pc, 0, sizeof(pc));
+    pc.src_w = src_w;
+    pc.src_h = src_h;
+    pc.dst_w = dst_w;
+    pc.dst_h = dst_h;
+    pc.flags = 0u; /* Preserve SDR/HDR bytes; the pack owns interpolation only. */
+    opti_vk_cmd_compute_barrier(st->vk, cb);
+    opti_vk_cmd_dispatch(st->vk, cb, &st->pipe_blit, set, &pc,
+                         (uint32_t)sizeof(pc), (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
+    if (opti_vk_cmd_end(st->vk, cb) != 0) {
+        fg_clear_all_raw_views(st);
+        return 0u;
+    }
+    fg_clear_all_raw_views(st);
+    marker = marker_va ? (uint32_t *)(uintptr_t)marker_va : &st->marker_scratch;
+    words = opti_ps5vk_build_inline(cb, dst_words, max_words, NULL, 0u, marker,
+                                    marker_val ? marker_val : 1u);
+    if (words > 0u) {
+        __atomic_fetch_add(&st->real_dispatches, 1u, __ATOMIC_RELAXED);
+    }
+    return words;
+}
+
 static uint32_t fg_lsfg_prepare_swapchain_block(OptiFgState           *st,
                                                 const OptiFrameInputs *inputs,
                                                 const OptiConfig      *cfg,
+                                                uint32_t               slot_idx,
                                                 const OptiGfx10Desc   *prev_swap_desc,
                                                 const OptiGfx10Desc   *cur_swap_desc,
                                                 const OptiGfx10Desc   *out_scanout_desc0,
@@ -1206,11 +1331,13 @@ static uint32_t fg_lsfg_prepare_swapchain_block(OptiFgState           *st,
                                                 uint32_t               swap_w,
                                                 uint32_t               swap_h,
                                                 uint8_t                swap_hdr,
+                                                uint64_t               marker_va,
+                                                uint32_t               marker_val,
                                                 uint32_t              *dst_words,
                                                 uint32_t               max_words,
                                                 uint32_t              *adds_out) {
     struct ng_image newer, older, added[2];
-    uint32_t count, adds = 0u, words, mult;
+    uint32_t count, adds = 0u, words, mult, used = 0u;
     uint64_t token;
     (void)inputs; /* LSFG progress is driven exclusively by real-game flip tokens. */
     if (adds_out) {
@@ -1226,35 +1353,119 @@ static uint32_t fg_lsfg_prepare_swapchain_block(OptiFgState           *st,
     if (!opti_lsfg4_ready(st->lsfg)) {
         return 0u;
     }
-    if (swap_w != opti_lsfg4_frame_width(st->lsfg) ||
-        swap_h != opti_lsfg4_frame_height(st->lsfg)) {
-        return 0u;
-    }
-    if (fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older) != 0 ||
-        fg_lsfg_desc_to_image(cur_swap_desc, swap_w, swap_h, swap_hdr, &newer) != 0 ||
-        fg_lsfg_desc_to_image(out_scanout_desc0, swap_w, swap_h, swap_hdr, &added[0]) != 0) {
-        return 0u;
-    }
     mult = (cfg && cfg->fg_multiplier >= (uint32_t)OPTI_FG_MULT_X3) ? 3u : 2u;
     count = (mult >= 3u) ? 2u : 1u;
-    if (count == 2u) {
+    if (swap_w != opti_lsfg4_frame_width(st->lsfg) ||
+        swap_h != opti_lsfg4_frame_height(st->lsfg)) {
+        OptiGfx10Desc bridge_desc[4];
+        const uint32_t pack_w = opti_lsfg4_frame_width(st->lsfg);
+        const uint32_t pack_h = opti_lsfg4_frame_height(st->lsfg);
+        const enum ng_format fmt = swap_hdr ? NG_FMT_RGB10A2 : NG_FMT_RGBA8;
+        uint32_t n;
+        if (!st->lsfg_scale_ready || st->lsfg_bridge_hdr != swap_hdr ||
+            pack_w == 0u || pack_h == 0u ||
+            pack_w > swap_w || pack_h > swap_h ||
+            (uint64_t)pack_w * swap_h != (uint64_t)pack_h * swap_w ||
+            fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older) != 0 ||
+            fg_lsfg_desc_to_image(cur_swap_desc, swap_w, swap_h, swap_hdr, &newer) != 0 ||
+            fg_lsfg_desc_to_image(out_scanout_desc0, swap_w, swap_h, swap_hdr, &added[0]) != 0 ||
+            (count == 2u &&
+             fg_lsfg_desc_to_image(out_scanout_desc1, swap_w, swap_h, swap_hdr, &older) != 0)) {
+            return 0u;
+        }
+        for (n = 0u; n < 4u; ++n) {
+            if (st->lsfg_bridge[n].address == 0u ||
+                st->lsfg_bridge[n].width != pack_w || st->lsfg_bridge[n].height != pack_h ||
+                st->lsfg_bridge[n].format != (uint8_t)fmt) return 0u;
+            fg_lsfg_image_to_desc(&st->lsfg_bridge[n], &bridge_desc[n]);
+        }
+        if (used >= max_words) return 0u;
+        n = fg_lsfg_emit_scale(st, slot_idx, prev_swap_desc->words, 0u,
+                               bridge_desc[0].words, 2u, st->set_lsfg_down[0],
+                               swap_w, swap_h, pack_w, pack_h,
+                               dst_words + used, max_words - used, marker_va, marker_val);
+        if (n == 0u) return 0u;
+        used += n;
+        if (used >= max_words) return 0u;
+        n = fg_lsfg_emit_scale(st, slot_idx, cur_swap_desc->words, 1u,
+                               bridge_desc[1].words, 3u, st->set_lsfg_down[1],
+                               swap_w, swap_h, pack_w, pack_h,
+                               dst_words + used, max_words - used, marker_va, marker_val + 1u);
+        if (n == 0u) return 0u;
+        used += n;
+        older = st->lsfg_bridge[0];
+        newer = st->lsfg_bridge[1];
+        added[0] = st->lsfg_bridge[2];
+        added[1] = st->lsfg_bridge[3];
+    } else if (fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older) != 0 ||
+               fg_lsfg_desc_to_image(cur_swap_desc, swap_w, swap_h, swap_hdr, &newer) != 0 ||
+               fg_lsfg_desc_to_image(out_scanout_desc0, swap_w, swap_h, swap_hdr, &added[0]) != 0) {
+        return 0u;
+    }
+    if (count == 2u && swap_w == opti_lsfg4_frame_width(st->lsfg) &&
+        swap_h == opti_lsfg4_frame_height(st->lsfg)) {
         if (fg_lsfg_desc_to_image(out_scanout_desc1, swap_w, swap_h, swap_hdr, &added[1]) != 0) {
             return 0u;
         }
-    } else {
+    } else if (count == 1u) {
         added[1] = added[0];
     }
+    if (used >= max_words) {
+        opti_lsfg4_abort_step(st->lsfg);
+        return 0u;
+    }
     words = opti_lsfg4_emit_variant(st->lsfg, token, &newer, &older, added, count,
-                                    dst_words, max_words, &adds);
+                                    dst_words + used, max_words - used, &adds);
     if (words == 0u) {
         opti_lsfg4_abort_step(st->lsfg);
         return 0u;
+    }
+    used += words;
+    if (swap_w != opti_lsfg4_frame_width(st->lsfg) ||
+        swap_h != opti_lsfg4_frame_height(st->lsfg)) {
+        const uint32_t pack_w = opti_lsfg4_frame_width(st->lsfg);
+        const uint32_t pack_h = opti_lsfg4_frame_height(st->lsfg);
+        uint32_t n = 0u;
+        if (adds > 0u) {
+            OptiGfx10Desc src;
+            fg_lsfg_image_to_desc(&st->lsfg_bridge[2], &src);
+            if (used >= max_words) {
+                opti_lsfg4_abort_step(st->lsfg);
+                return 0u;
+            }
+            n = fg_lsfg_emit_scale(st, slot_idx, src.words, 0u,
+                                   out_scanout_desc0->words, 4u, st->set_lsfg_up[0],
+                                   pack_w, pack_h, swap_w, swap_h,
+                                   dst_words + used, max_words - used, marker_va, marker_val + 2u);
+            if (n == 0u) {
+                opti_lsfg4_abort_step(st->lsfg);
+                return 0u;
+            }
+            used += n;
+        }
+        if (adds >= 2u) {
+            OptiGfx10Desc src;
+            fg_lsfg_image_to_desc(&st->lsfg_bridge[3], &src);
+            if (used >= max_words) {
+                opti_lsfg4_abort_step(st->lsfg);
+                return 0u;
+            }
+            n = fg_lsfg_emit_scale(st, slot_idx, src.words, 1u,
+                                   out_scanout_desc1->words, 4u, st->set_lsfg_up[1],
+                                   pack_w, pack_h, swap_w, swap_h,
+                                   dst_words + used, max_words - used, marker_va, marker_val + 3u);
+            if (n == 0u) {
+                opti_lsfg4_abort_step(st->lsfg);
+                return 0u;
+            }
+            used += n;
+        }
     }
     if (adds_out) {
         *adds_out = adds;
     }
     __atomic_fetch_add(&st->real_dispatches, 1u, __ATOMIC_RELAXED);
-    return words;
+    return used;
 }
 
 uint32_t opti_gpu_fg_prepare_swapchain_block_ex2(void                  *fg_state,
@@ -1280,9 +1491,11 @@ uint32_t opti_gpu_fg_prepare_swapchain_block_ex2(void                  *fg_state
     }
     if (st && st->mode == (uint32_t)OPTI_FG_LSFG) {
         return fg_lsfg_prepare_swapchain_block(st, inputs, cfg,
+                                               slot_idx,
                                                prev_swap_desc, cur_swap_desc,
                                                out_scanout_desc0, out_scanout_desc1,
                                                swap_w, swap_h, swap_hdr,
+                                               marker_va, marker_val,
                                                dst_words, max_words, adds_out);
     }
     const uint32_t  slot = slot_idx % OPTI_FG_CMD_SLOTS;
@@ -1770,6 +1983,7 @@ static int fg_common_init(void **state_out, const OptiBackendInitParams *p, uint
     st->vram_bytes = vram;
 
     if (mode == (uint32_t)OPTI_FG_LSFG) {
+        uint32_t pack_w = 0u, pack_h = 0u;
         st->lsfg = opti_lsfg4_create((const OptiGpuDmemOps *)p->dmem_ops);
         if (!st->lsfg) {
             free(st);
@@ -1780,6 +1994,35 @@ static int fg_common_init(void **state_out, const OptiBackendInitParams *p, uint
             opti_lsfg4_format_status(st->lsfg, status, sizeof(status));
             st->lsfg_logged = 1u;
             opti_core_logf((uint8_t)OPTI_LOG_WARN, "lsfg4", "%s; original frames preserved", status);
+        } else {
+            pack_w = opti_lsfg4_frame_width(st->lsfg);
+            pack_h = opti_lsfg4_frame_height(st->lsfg);
+            st->lsfg_bridge_hdr = p->hdr_enabled ? 1u : 0u;
+            if (fg_init_lsfg_scale_vk(st, p) == 0 &&
+                pack_w > 0u && pack_h > 0u &&
+                pack_w <= st->width && pack_h <= st->height &&
+                (pack_w != st->width || pack_h != st->height)) {
+                const enum ng_format fmt = st->lsfg_bridge_hdr ? NG_FMT_RGB10A2 : NG_FMT_RGBA8;
+                uint32_t i;
+                for (i = 0u; i < 4u; ++i) {
+                    if (opti_lsfg4_alloc_tiled_image(st->lsfg, fmt, pack_w, pack_h,
+                                                     &st->lsfg_bridge[i]) != 0) {
+                        st->lsfg_scale_ready = 0u;
+                        opti_core_logf((uint8_t)OPTI_LOG_WARN, "lsfg4",
+                                       "size bridge images unavailable; original frames preserved");
+                        break;
+                    }
+                }
+                if (i == 4u) {
+                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "lsfg4",
+                                   "frame sizing enabled: game %ux%u -> pack %ux%u -> game output",
+                                   (unsigned)st->width, (unsigned)st->height,
+                                   (unsigned)pack_w, (unsigned)pack_h);
+                }
+            } else if (!st->lsfg_scale_ready && p->vk_ctx) {
+                opti_core_logf((uint8_t)OPTI_LOG_WARN, "lsfg4",
+                               "GPU resize helper unavailable; original frames preserved on size mismatch");
+            }
         }
         *state_out = st;
         return 0;
@@ -1930,8 +2173,13 @@ const OptiFgBackend g_opti_fg_motion = {
 
 /* LSFG 4 (optional verified graph pack): independent of scaler/MV/depth, x2/x3. */
 static uint64_t fg_lsfg_vram(const OptiBackendInitParams *p) {
-    (void)p;
-    return (UINT64_C(68) << 20); /* 4K 50% pack work images (~62 MiB) + fixed part margin */
+    const uint32_t ow = (p && p->output_width > 0u) ? p->output_width : 3840u;
+    const uint32_t oh = (p && p->output_height > 0u) ? p->output_height : 2160u;
+    const uint64_t pack_work_and_fixed = UINT64_C(68) << 20;
+    /* Four 1440p RGBA staging images are needed only when the game's surface
+     * and the verified 1440p pack don't have the same dimensions. */
+    const uint64_t bridge = (ow != 2560u || oh != 1440u) ? (UINT64_C(64) << 20) : 0u;
+    return pack_work_and_fixed + bridge;
 }
 static int fg_lsfg_init(void **s, const OptiBackendInitParams *p) {
     return fg_common_init(s, p, (uint32_t)OPTI_FG_LSFG, fg_lsfg_vram(p));

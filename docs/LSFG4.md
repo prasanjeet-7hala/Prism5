@@ -62,8 +62,10 @@ modifications, and complete-source notes.
   the degradation status, does not rewrite pack shaders, and does not silently substitute
   another generator.
 - No Flow Scale UI option is exposed: only exact reference hashes are trusted.
-- No automatic resolution change is performed. The game swapchain must match the pack size;
-  a mismatch keeps original real frames and reports both sizes.
+- Prism does not change the PS5's display setting. When game buffers are larger than the
+  verified pack, Prism scales captured frames down to pack size and generated frames back
+  up to the game's registered output size. Smaller game buffers than the pack remain
+  unsupported and keep the original frames.
 
 ## History reset and format changes
 
@@ -77,7 +79,7 @@ Graph history is restarted on:
 
 The first graph frame after a restart runs only the REAL history list and never presents
 an unwritten added frame. HDR10 and SDR swapchain descriptors are passed with their real
-format; HDR output remains a hardware-validation item.
+format; scaled HDR output remains a hardware-validation item.
 
 ## Command buffer / memory design
 

@@ -2158,7 +2158,7 @@ prepare_swap_fg:
                                (swap_w != pack_w || swap_h != pack_h)) {
                         char mismatch[96];
                         snprintf(mismatch, sizeof(mismatch),
-                                 "LSFG 4 pack is %ux%u; swapchain is %ux%u",
+                                 "LSFG 4 resize bridge failed (%ux%u pack, %ux%u game output)",
                                  (unsigned)pack_w, (unsigned)pack_h,
                                  (unsigned)swap_w, (unsigned)swap_h);
                         set_preserved_frames_reason(pipe->last_degradation_reason,

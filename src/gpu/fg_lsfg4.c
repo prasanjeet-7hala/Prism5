@@ -70,6 +70,15 @@ struct OptiLsfg4 {
     int64_t        work_phys;
     uint8_t        work_owned;
 
+    /* Optional tiled frames used to bridge game and pack dimensions. */
+    struct {
+        void *cpu;
+        uint64_t bytes;
+        int64_t phys;
+        uint8_t owned;
+    } bridge_images[8];
+    uint32_t bridge_image_count;
+
     OptiLsfg4Reason reason;
     char            detail[96];
 
@@ -146,9 +155,20 @@ static void lsfg_unmap_one(const OptiLsfg4 *s, void *va, int64_t phys, uint64_t 
 }
 
 static void lsfg_release_resources(OptiLsfg4 *s) {
+    uint32_t i;
     if (!s) {
         return;
     }
+    for (i = 0u; i < s->bridge_image_count; ++i) {
+        if (s->bridge_images[i].cpu) {
+            lsfg_unmap_one(s, s->bridge_images[i].cpu,
+                           s->bridge_images[i].phys,
+                           s->bridge_images[i].bytes,
+                           s->bridge_images[i].owned);
+        }
+    }
+    memset(s->bridge_images, 0, sizeof(s->bridge_images));
+    s->bridge_image_count = 0u;
     if (s->fixed_cpu) {
         lsfg_unmap_one(s, s->fixed_cpu, s->fixed_phys, s->fixed_cap, s->fixed_owned);
     }
@@ -242,6 +262,47 @@ uint32_t opti_lsfg4_max_adds(const OptiLsfg4 *s)       { return s ? s->max_adds 
 uint64_t opti_lsfg4_work_bytes(const OptiLsfg4 *s)     { return s ? s->work_bytes : 0u; }
 uint64_t opti_lsfg4_fixed_bytes(const OptiLsfg4 *s)    { return s ? s->fixed_bytes : 0u; }
 uint32_t opti_lsfg4_file_bytes(const OptiLsfg4 *s)     { return s ? s->file_bytes : 0u; }
+
+int opti_lsfg4_alloc_tiled_image(OptiLsfg4 *s,
+                                 enum ng_format format,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 struct ng_image *image) {
+    void *cpu = NULL;
+    int64_t phys = -1;
+    uint8_t owned = 0u;
+    uint64_t bytes, free_bytes = 0u;
+
+    if (!s || !image || !s->graph_open || s->bridge_image_count >= 8u ||
+        ng_image_tiled(image, format, width, height) != 0) {
+        return -1;
+    }
+    bytes = lsfg_up(image->bytes, OPTI_LSFG4_FIXED_ALIGN);
+    if (s->has_dmem && s->dmem.avail_bytes &&
+        (s->dmem.avail_bytes(s->dmem.ctx, &free_bytes) != 0 ||
+         free_bytes < bytes + OPTI_LSFG4_WORK_RESERVE)) {
+        return -1;
+    }
+    if (bytes == 0u ||
+        lsfg_dmem_alloc(s, bytes, OPTI_LSFG4_FIXED_ALIGN, 0u, 0u,
+                        &cpu, &phys, &owned) != 0 || !cpu ||
+        ((uintptr_t)cpu & 0xffu) != 0u) {
+        if (cpu) {
+            lsfg_unmap_one(s, cpu, phys, bytes, owned);
+        }
+        return -1;
+    }
+    memset(cpu, 0, (size_t)bytes);
+    opti_ps5vk_flush_cache(cpu, (size_t)bytes);
+    image->address = (uint64_t)(uintptr_t)cpu;
+    s->bridge_images[s->bridge_image_count].cpu = cpu;
+    s->bridge_images[s->bridge_image_count].bytes = bytes;
+    s->bridge_images[s->bridge_image_count].phys = phys;
+    s->bridge_images[s->bridge_image_count].owned = owned;
+    s->bridge_image_count++;
+    return 0;
+}
+
 void opti_lsfg4_run_stats(const OptiLsfg4 *s, uint64_t *steps, uint64_t *restarts) {
     if (steps)    { *steps = s ? s->steps_built : 0u; }
     if (restarts) { *restarts = s ? s->restarts : 0u; }
