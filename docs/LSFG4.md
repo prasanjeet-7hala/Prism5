@@ -14,11 +14,12 @@ INT8, PSSR, and any other scaler, and does not require a title profile or 3D MV 
 
 ## Pack requirements and verification
 
-Only a SHA-256 allow-listed, verified pack is accepted. The initial allow-list contains
-the verified **3840x2160, Flow Scale 50%** reference pack:
+Only SHA-256 allow-listed, verified packs are accepted. The allow-list contains the
+verified **3840x2160, Flow Scale 50% and 33%** reference packs:
 
 ```
 SHA-256 7c1cb46ecbb12c69514cc63f604bc85f57874dc9d04cfa45336556fa05df9a80
+SHA-256 2208c528f2a3ac5ab8f57bf0b6d609a645f12ddcd3d458560a2a098ea694603d
 ```
 
 Validation order is fail-closed and happens before any GPU-visible allocation:
@@ -58,7 +59,7 @@ modifications, and complete-source notes.
   for other generators (OFF/FSR 3.1 FG/MOTION). Prism5 logs the limitation, reports it in
   the degradation status, does not rewrite pack shaders, and does not silently substitute
   another generator.
-- No Flow Scale UI option is exposed: only the verified 50% reference hash is trusted.
+- No Flow Scale UI option is exposed: only the verified 50% and 33% reference hashes are trusted.
 - No automatic resolution change is performed. A non-3840x2160 swapchain falls back to
   original real frames with a clear reason.
 
