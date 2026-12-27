@@ -577,7 +577,7 @@ static OPTI_TEST_NOINLINE void test_module_flip_pacer_telemetry_and_rest_mode(vo
  * ========================================================================= */
 typedef struct MockScanoutEnv {
     /* Scanouts are opaque, but the submit path writes full command blocks. */
-    uint8_t  mem[4][OPTI_FLIP_VO_SUBMIT_BYTES];
+    uint8_t  mem[4][((OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t) + 0xFFFFu) & ~0xFFFFu];
     uint32_t alloc_count;
     uint64_t last_alloc_bytes;
     uint32_t free_count;
@@ -5398,6 +5398,119 @@ cleanup_rt_append:
     assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
 }
 
+/* PBZ Base report: LSFG x2 has a 21,971-word block and an empty AGC head.
+ * The native lazy-open probe must reach the verified same-thread append path,
+ * whose staging slot is larger than the old 64 KiB FSR-only allocation. */
+static OPTI_TEST_NOINLINE void test_pbz_base_lsfg_large_empty_present(void) {
+    static OptiFlipPacer pacer;
+    static uint32_t dcb_buf[120];
+    static uint32_t block[21971u - 17u - 16u];
+    OptiFlipPacerConfig fpc;
+    OptiFlipPacerOps fpo;
+    OptiVideoOutBuffer game_bufs[2];
+    OptiAgcCbHead cb;
+    OptiAgcSubmitDesc desc;
+    OptiFlipPacerStats stats;
+    uint8_t attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t sdr_fmt = UINT64_C(0x8000000022000000);
+    uint64_t flip_got = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+    uint64_t append_va = 0u;
+    uint32_t append_words = 0u;
+    uint32_t frame, cur, rot;
+
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    memset(&g_rtapp_sub, 0, sizeof(g_rtapp_sub));
+    g_vrr_env.now_ns = UINT64_C(12000000000);
+    g_vrr_env.cur_disp = -1;
+    g_vrr_env.vblank_step_ns = UINT64_C(16667000);
+    for (cur = 0u; cur < (uint32_t)(sizeof(block) / sizeof(block[0])); ++cur) {
+        block[cur] = OPTI_PM4_NOP1;
+    }
+
+    memset(&fpc, 0, sizeof(fpc));
+    fpc.flip_got_va = (uint64_t)(uintptr_t)&flip_got;
+    fpc.orig_flip_va = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+    fpc.gpu_label_va = (uint64_t)(uintptr_t)&g_vrr_env.gpu_label;
+    fpc.flip_is_agc_dcb = 1u;
+    fpc.pbz_base = 1u;
+    fpc.mem_budget_bytes = UINT64_C(256) << 20;
+    memset(&fpo, 0, sizeof(fpo));
+    fpo.agc_release_mem = mock_rtapp_release_mem;
+    fpo.agc_cb_nop = mock_vo_agc_cb_nop;
+    fpo.vo_submit_flip = mock_vrr_submit_flip;
+    fpo.vo_get_flip_status = mock_vrr_get_flip_status;
+    fpo.vo_wait_vblank = mock_vrr_wait_vblank;
+    fpo.vo_set_flip_rate = mock_vrr_set_flip_rate;
+    fpo.vo_register_buffers2 = mock_sc_reg_bufs2;
+    fpo.vo_unregister_buffers = mock_sc_unreg_bufs;
+    fpo.dmem_alloc = mock_sc_dmem_alloc;
+    fpo.dmem_free = mock_sc_dmem_free;
+    fpo.now_ns = mock_vrr_now_ns;
+    fpo.sleep_us = mock_vrr_sleep_us;
+    assert(opti_flip_pacer_init(&pacer, &fpc, &fpo) == 0);
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)0x740000000ULL;
+    game_bufs[1].data = (void *)(uintptr_t)0x742000000ULL;
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
+    __atomic_store_n(&pacer.refresh_measured, 1u, __ATOMIC_RELEASE);
+    pbz_lazy_chunk = dcb_buf;
+    pbz_lazy_words = 120u;
+
+    for (frame = 0u; frame < 3u; ++frame) {
+        assert(opti_flip_pacer_begin_lsfg_update(&pacer) == 1);
+        for (cur = 0u; cur < 2u; ++cur) {
+            for (rot = 0u; rot < 2u; ++rot) {
+                assert(opti_flip_pacer_set_swap_fg_slot_real_ex(
+                    &pacer, cur, rot, (int32_t)(cur ^ 1u), pacer.gen_bufs[rot],
+                    -1, -1, block, (uint32_t)(sizeof(block) / sizeof(block[0])), 1u, 1u));
+            }
+        }
+        opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen, (uint32_t)OPTI_FG_LSFG,
+                                              (uint32_t)OPTI_FG_MULT_X2, 0x5566u, NULL, NULL, 1u);
+        assert(pacer.swap_fg_min_words == 21971u);
+        memset(&cb, 0, sizeof(cb));
+        g_vrr_env.now_ns += UINT64_C(34000000);
+        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, (int32_t)(frame & 1u),
+                                               1, (int64_t)(frame + 1u), 0u) != 0u);
+        if (frame == 0u) {
+            assert(pacer.rt_append_state == 1u && pacer.rt_append_probes == 1u);
+            assert(pacer.pub_seq == 0u);
+            assert(opti_flip_pacer_on_submit_dcb_rt(&pacer, (uint64_t)(uintptr_t)dcb_buf,
+                                                    120u, NULL, NULL) == -1);
+            assert(pacer.rt_append_state == 2u && pacer.rt_append_need_bufs == 1u);
+            assert(opti_flip_pacer_step_worker(&pacer) == 0);
+            assert(pacer.vo_submit_ready == 1u);
+            assert(pacer.vo_submit_bytes >= (21971u + 17u) * sizeof(uint32_t));
+            assert((pacer.vo_submit_bytes & 0xFFFFu) == 0u);
+        } else if (frame == 1u) {
+            assert(pacer.pub_seq == 1u);
+            assert(opti_flip_pacer_step_worker(&pacer) == 1);
+        } else {
+            assert(pacer.rt_append_match_va != 0u && pacer.rt_append_active == 1u);
+            assert(opti_flip_pacer_on_submit_dcb_rt(&pacer, (uint64_t)(uintptr_t)dcb_buf,
+                                                    120u, &append_va, &append_words) == 1);
+            assert(append_va == (uint64_t)(uintptr_t)pacer.vo_submit_va[0]);
+            assert(append_words == 21971u + 17u);
+            desc.words = (uint32_t *)(uintptr_t)append_va;
+            desc.word_count = append_words;
+            desc._pad = 0u;
+            assert(mock_rtapp_submit_dcb_s16((uint64_t)(uintptr_t)&desc, 0u, 0u, 0u, 0u, 0u) == 0);
+            assert(opti_flip_pacer_step_worker(&pacer) == 1);
+            assert(pacer.stat_flip_fg_injected == 1u);
+            opti_flip_pacer_get_stats(&pacer, &stats);
+            assert(stats.fg_flips_presented == 1u);
+        }
+    }
+    pbz_lazy_chunk = NULL;
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
+}
+
 static OPTI_TEST_NOINLINE void test_fp16_64bpp_swapchain_fail_closed_and_recovery(void) {
     static OptiFlipPacer pacer;
     OptiFlipPacerConfig  fpc;
@@ -6389,6 +6502,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(11);
     test_small_dcb_render_thread_ib1_append(12);
     test_small_dcb_render_thread_ib1_append(13);
+    test_pbz_base_lsfg_large_empty_present();
     test_adaptive_fg();
     test_fp16_64bpp_swapchain_fail_closed_and_recovery();
     test_rt_append_cancel_gen_change_and_single_thread_alloc();

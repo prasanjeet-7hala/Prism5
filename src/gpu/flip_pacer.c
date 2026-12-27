@@ -234,9 +234,7 @@ static int32_t default_dmem_alloc(void     *ctx,
     static const int              k_types_scan[3] = { 12, 12, 0 };
     static const int              k_types_ib[3]   = { 0, 0, 12 };
     const int                    *k_types         =
-        (bytes == (uint64_t)OPTI_FLIP_VO_SUBMIT_BYTES && align == UINT64_C(0x10000))
-            ? k_types_ib
-            : k_types_scan;
+        (align == UINT64_C(0x10000)) ? k_types_ib : k_types_scan;
     const size_t                  k_aligns[3] = {
         (size_t)(align > 0u ? align : UINT64_C(0x200000)),
         0x20000u,
@@ -1583,10 +1581,22 @@ static void pacer_reset_rt_append(OptiFlipPacer *p) {
 }
 
 static uint64_t pacer_vo_submit_need_bytes(const OptiFlipPacer *p) {
-    if (p && __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG) {
-        return (uint64_t)(OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t);
+    /* PBZ Base can switch from FSR FG to LSFG while keeping its verified
+     * small-DCB append path. Allocate the larger pair from the outset so a
+     * live mode switch never has to replace GPU-visible staging slots. */
+    if (p && (p->cfg.pbz_base ||
+              __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG)) {
+        const uint64_t raw = (uint64_t)(OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t);
+        return (raw + UINT64_C(0xFFFF)) & ~UINT64_C(0xFFFF);
     }
     return (uint64_t)OPTI_FLIP_VO_SUBMIT_BYTES;
+}
+
+static int pacer_pbz_empty_fg_eligible(const OptiFlipPacer *p) {
+    const uint32_t mode = p ? __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) : 0u;
+    return mode == (uint32_t)OPTI_FG_FSR3 ||
+           (p && p->cfg.pbz_base && mode == (uint32_t)OPTI_FG_LSFG &&
+            __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2);
 }
 
 static void pacer_free_vo_submit_bufs_locked(OptiFlipPacer *p) {
@@ -5330,7 +5340,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
      * unrelated work if the game reuses an unsubmitted packet address. */
     if (((p->cfg.pbz_base && __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2) ||
          (p->cfg.pbz_pro && __atomic_exchange_n(&p->pbz_last_probe_late, 0u, __ATOMIC_ACQ_REL))) &&
-        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3 &&
+        pacer_pbz_empty_fg_eligible(p) &&
         __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
         __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
@@ -5388,7 +5398,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 !cb_chk->down && !__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2;
             if ((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && p->ops.agc_release_mem && !cb_chk->up &&
-                __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3 &&
+                pacer_pbz_empty_fg_eligible(p) &&
                 !__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) &&
@@ -5447,15 +5457,14 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                 : 0;
                 uint8_t        st_app     = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
 
-                const int pbz_x2 = p->cfg.pbz_base &&
-                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_FSR3 &&
+                const int pbz_x2 = p->cfg.pbz_base && pacer_pbz_empty_fg_eligible(p) &&
                     __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
                 /* A later PBZ present can reuse the same allocation with its
                  * cursor reset. A submit covering the old address no longer
                  * verifies that packet. Ignore unrelated allocations. */
                 if (!pbz_x2 && (p->cfg.pbz_pro || p->cfg.pbz_base) &&
                     st_app == 1u && rcode == 4u && !cb_chk->up && cb_chk->bottom &&
-                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3) {
+                    pacer_pbz_empty_fg_eligible(p)) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t probe = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
@@ -5480,7 +5489,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                  * covering the reused address must not run the old FG block. */
                 if ((p->cfg.pbz_base || p->cfg.pbz_pro) && st_app == 2u &&
                     rcode == 4u && !cb_chk->up && cb_chk->bottom &&
-                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3) {
+                    pacer_pbz_empty_fg_eligible(p)) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t match = __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE);
@@ -5600,7 +5609,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     if ((pbz_x2 || pro_first) && rcode == 4u && st_app <= 1u && orig_fn &&
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u && p->ops.dmem_alloc &&
                         (!cb_chk->bottom || !cb_chk->up || !cb_chk->down) &&
-                        min_w <= OPTI_FLIP_VO_SUBMIT_BYTES / sizeof(uint32_t) - 17u) {
+                        (uint64_t)(min_w + 17u) * sizeof(uint32_t) <= pacer_vo_submit_need_bytes(p)) {
                         const uint32_t owner = __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE);
                         const uint32_t mult_before = __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE);
                         const uint64_t packet = orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9);
@@ -5609,7 +5618,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         if (owner != __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) ||
                             __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) ||
                             !__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) ||
-                            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) != OPTI_FG_FSR3 ||
+                            !pacer_pbz_empty_fg_eligible(p) ||
                             mult_before != __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE)) {
                             pacer_lsfg_retire_claim(p, lsfg_gen);
                             return packet;
