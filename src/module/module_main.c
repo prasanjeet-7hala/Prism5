@@ -18,6 +18,7 @@
 
 #include "module_internal.h"
 #include "module_heap.h"
+#include "crash_capture.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -1298,6 +1299,7 @@ static int module_detect_host_uses_agc(const OptiModuleBootstrap *boot) {
 static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
     OptiModuleRuntime *m = &g_mod;
     char               log_path[256];
+    char               crash_path[256];
 
     if (!opti_bootstrap_is_valid(boot)) {
         if (boot) {
@@ -1346,6 +1348,17 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
         opti_core_log_init(m->shm, log_path, m->cfg.log_level);
     } else {
         opti_core_log_init(m->shm, NULL, m->cfg.log_level);
+    }
+    if (m->boot_copy.data_dir[0] != '\0' &&
+        snprintf(crash_path, sizeof(crash_path), "%.192s/logs/prism5_crash.log",
+                 m->boot_copy.data_dir) < (int)sizeof(crash_path)) {
+        if (opti_crash_capture_install(crash_path) == 0) {
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "module",
+                           "fatal-signal capture armed at %s", crash_path);
+        } else {
+            opti_core_logf((uint8_t)OPTI_LOG_WARN, "module",
+                           "fatal-signal capture could not open %s", crash_path);
+        }
     }
 
     /* 2a. Install pre-resolved in-game Direct Memory ops & probe live free DMEM FIRST so we
@@ -1810,6 +1823,7 @@ static void module_stop_internal(int from_worker_thread) {
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
+    opti_crash_capture_uninstall();
 
     /*
      * Strict hardware-safe teardown order:
