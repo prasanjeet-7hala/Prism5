@@ -3270,6 +3270,12 @@ void opti_gpu_pipeline_get_stats_window(const OptiGpuPipeline *pipe, OptiGpuStat
         /* Authoritative HDMI-presented count whenever Flip Pacer is attached
          * (never leak synthetic stat_fg_generated during fail-closed standby). */
         out->frames_generated = fpst.fg_flips_presented;
+        out->lsfg_ready_misses = fpst.lsfg_ready_misses;
+        out->lsfg_inflight_rejects = fpst.lsfg_inflight_rejects;
+        out->lsfg_buffer_rejects = fpst.lsfg_buffer_rejects;
+        out->lsfg_recheck_rejects = fpst.lsfg_recheck_rejects;
+        out->lsfg_stage_successes = fpst.lsfg_stage_successes;
+        out->lsfg_build_defers = fpst.lsfg_build_defers;
         if (fpst.buffers_registered || fpst.fg_flips_presented > 0u || fpst.generated_fps > 0.0f) {
             out->fg_gpu_ms     = fpst.fg_gpu_ms;
             out->generated_fps = fpst.generated_fps;

@@ -4119,6 +4119,9 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
         __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST) > 0 ||
         __atomic_load_n(&p->vo_submit_pending, __ATOMIC_SEQ_CST) != 0u ||
         __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u) {
+        if (p) {
+            __atomic_fetch_add(&p->stat_lsfg_build_defers, 1u, __ATOMIC_RELAXED);
+        }
         return 0;
     }
     {
@@ -4126,6 +4129,7 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
             __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_SEQ_CST) != 0u) {
             if (built_mode == (uint32_t)OPTI_FG_LSFG) {
+                __atomic_fetch_add(&p->stat_lsfg_build_defers, 1u, __ATOMIC_RELAXED);
                 return 0; /* unconsumed LSFG publication is protected until claimed */
             }
             __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
@@ -5008,6 +5012,11 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     pacer_record_flip_order(p, buf_idx, prev_idx);
 
     if (is_lsfg && lsfg_gen == 0u) {
+        __atomic_fetch_add(&p->stat_lsfg_ready_misses, 1u, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (is_lsfg && in_flight > max_in_flight) {
+        __atomic_fetch_add(&p->stat_lsfg_inflight_rejects, 1u, __ATOMIC_RELAXED);
         return 0;
     }
     if (cut || in_flight > max_in_flight || prev_idx < 0 || prev_idx == buf_idx ||
@@ -5015,6 +5024,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         flush_pkt == NULL || p->cfg.gpu_label_va == 0u ||
         __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u ||
         !__atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE)) {
+        if (is_lsfg) {
+            __atomic_fetch_add(&p->stat_lsfg_recheck_rejects, 1u, __ATOMIC_RELAXED);
+        }
         return 0;
     }
 
@@ -5033,6 +5045,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         }
     }
     if (slot_i < 0) {
+        if (is_lsfg) {
+            __atomic_fetch_add(&p->stat_lsfg_recheck_rejects, 1u, __ATOMIC_RELAXED);
+        }
         return 0;
     }
 
@@ -5083,6 +5098,8 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
             }
             if (!found_idle && have_cand && (cand_b0 >= 0 || cand_b1 >= 0 || cand_rb >= 0)) {
                 need_wait = 1;
+            } else if (!found_idle && is_lsfg) {
+                __atomic_fetch_add(&p->stat_lsfg_buffer_rejects, 1u, __ATOMIC_RELAXED);
             }
         }
     }
@@ -5090,6 +5107,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
 
     if (need_wait) {
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
+            if (is_lsfg) {
+                __atomic_fetch_add(&p->stat_lsfg_buffer_rejects, 1u, __ATOMIC_RELAXED);
+            }
             return 0;
         }
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
@@ -5142,6 +5162,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 uint32_t        b;
                 const uint32_t *src_words = pacer_swap_fg_words_ptr(p, cur_slot, rot);
                 if (!src_words) {
+                    if (is_lsfg) {
+                        __atomic_fetch_add(&p->stat_lsfg_recheck_rejects, 1u, __ATOMIC_RELAXED);
+                    }
                     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
                     return 0;
                 }
@@ -5187,8 +5210,14 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out, *real_buf_out);
                 __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&p->stat_flip_fg_injected, 1u, __ATOMIC_RELAXED);
+                if (is_lsfg) {
+                    __atomic_fetch_add(&p->stat_lsfg_stage_successes, 1u, __ATOMIC_RELAXED);
+                }
                 staged = 3;
             }
+        }
+        if (is_lsfg && chosen < 0) {
+            __atomic_fetch_add(&p->stat_lsfg_recheck_rejects, 1u, __ATOMIC_RELAXED);
         }
     }
     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
@@ -6899,6 +6928,12 @@ void opti_flip_pacer_get_stats(const OptiFlipPacer *p, OptiFlipPacerStats *out) 
     out->busy_buf_waits          = __atomic_load_n(&p->stat_busy_buf_waits, __ATOMIC_RELAXED);
     out->pace_sleeps             = __atomic_load_n(&p->stat_pace_sleeps, __ATOMIC_RELAXED);
     out->menu_bypasses           = __atomic_load_n(&p->stat_menu_bypasses, __ATOMIC_RELAXED);
+    out->lsfg_ready_misses       = __atomic_load_n(&p->stat_lsfg_ready_misses, __ATOMIC_RELAXED);
+    out->lsfg_inflight_rejects   = __atomic_load_n(&p->stat_lsfg_inflight_rejects, __ATOMIC_RELAXED);
+    out->lsfg_buffer_rejects     = __atomic_load_n(&p->stat_lsfg_buffer_rejects, __ATOMIC_RELAXED);
+    out->lsfg_recheck_rejects    = __atomic_load_n(&p->stat_lsfg_recheck_rejects, __ATOMIC_RELAXED);
+    out->lsfg_stage_successes    = __atomic_load_n(&p->stat_lsfg_stage_successes, __ATOMIC_RELAXED);
+    out->lsfg_build_defers       = __atomic_load_n(&p->stat_lsfg_build_defers, __ATOMIC_RELAXED);
     pacer_read_detail(p, out->detail);
     /* Only adjust this snapshot. Never pause or reset a live queue on a cutscene. */
     if (wukong_idle && out->fg_flips_presented &&
