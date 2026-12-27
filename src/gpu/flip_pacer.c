@@ -1274,12 +1274,18 @@ static void pacer_resolve_swapchain_dims(const OptiFlipPacer      *p,
     uint32_t w        = 0u;
     uint32_t h        = 0u;
     uint32_t stride_w = 0u;
+    int32_t  res_rc   = -1;
+    uint32_t res_w    = 0u;
+    uint32_t res_h    = 0u;
 
     /* 1. True VideoOut HDMI resolution (64-byte buffer: SceVideoOutResolutionStatus is 48 bytes!) */
     if (p && handle >= 0 && p->ops.vo_get_res_status) {
         uint32_t res[16];
         memset(res, 0, sizeof(res));
-        if (p->ops.vo_get_res_status(handle, res) == 0 &&
+        res_rc = p->ops.vo_get_res_status(handle, res);
+        res_w  = res[0];
+        res_h  = res[1];
+        if (res_rc == 0 &&
             res[0] >= 640u && res[0] <= 7680u &&
             res[1] >= 360u && res[1] <= 4320u) {
             w = res[0];
@@ -1310,6 +1316,11 @@ static void pacer_resolve_swapchain_dims(const OptiFlipPacer      *p,
             h = 2160u;
         }
     }
+    opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                   "resolution_probe: videoout_rc=0x%08x videoout=%ux%u stride_class=%u chosen=%ux%u source=%s",
+                   (unsigned)res_rc, (unsigned)res_w, (unsigned)res_h, (unsigned)stride_w,
+                   (unsigned)w, (unsigned)h,
+                   (res_w == w && res_h == h && res_rc == 0) ? "videoout" : "swap_fallback");
     *w_out = w;
     *h_out = h;
 }
