@@ -13,6 +13,7 @@ static const OptiCompatRule opti_compat_db[] = {
     {"PPSA28000", "01.005.000", "base", 1u, 0, 0, 0, 0, OPTI_GUARD_FINAL_DISPLAY},
     {"PPSA30803", "01.200.000", "base", 1u, 0, 0, 0, 0, OPTI_GUARD_HALF_MV},
     {"PPSA32802", "*", "any", 1u, 0, 0, 1, 0, OPTI_GUARD_NONE},
+    {"PPSA34579", "01.304.642", "base", 1u, 0, 0, 0, 0, OPTI_GUARD_SCALE_VIEW},
     {"PPSA34579", "01.304.642", "pro", 1u, 0, 0, 0, 0, OPTI_GUARD_NATIVE_PSSR},
     {"PPSA38500", "*", "any", 1u, 0, 0, 1, 0, OPTI_GUARD_NONE},
     {"PPSA38500", "01.002.001", "any", 1u, 0, 0, 1, 0, OPTI_GUARD_GTA_X3},
