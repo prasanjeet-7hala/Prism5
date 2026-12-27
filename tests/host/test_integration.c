@@ -8385,10 +8385,6 @@ static void test_compat_rules(void) {
             assert(!opti_compat_resolve(NULL, cases[i].id, "", model, "Auto", &r));
             unsigned flags = cases[i].native60 ? OPTI_BOOT_FLAG_NATIVE60 : 0u;
             if (cases[i].wait_base && model == OPTI_CONSOLE_BASE) flags |= OPTI_BOOT_FLAG_WAIT_SWAP;
-            if (!strcmp(cases[i].id, "PPSA34579")) {
-                flags |= model == OPTI_CONSOLE_BASE ? OPTI_BOOT_FLAG_SCALE_VIEW
-                                                    : OPTI_BOOT_FLAG_NATIVE_PSSR;
-            }
             assert(opti_compat_flags(&r) == flags);
             assert(opti_skip_early_120(r.defer120, 1, 96u << 20) == cases[i].defer);
             assert(!opti_skip_early_120(r.defer120, 0, 0));
