@@ -14,19 +14,21 @@ INT8, PSSR, and any other scaler, and does not require a title profile or 3D MV 
 
 ## Pack requirements and verification
 
-Only SHA-256 allow-listed, verified packs are accepted. The allow-list contains the
-verified **3840x2160, Flow Scale 50% and 33%** reference packs:
+Only SHA-256 allow-listed packs are accepted. The allow-list contains the
+**3840x2160, Flow Scale 50% and 33%** reference packs and the user-supplied
+**2560x1440** builder pack (300 real passes per state, matching the 33% graph shape):
 
 ```
 SHA-256 7c1cb46ecbb12c69514cc63f604bc85f57874dc9d04cfa45336556fa05df9a80
 SHA-256 2208c528f2a3ac5ab8f57bf0b6d609a645f12ddcd3d458560a2a098ea694603d
+SHA-256 53ef356c5626d47406b63cb1fa8368490016ed2dff0d7af162160fb7010022f5
 ```
 
 Validation order is fail-closed and happens before any GPU-visible allocation:
 
-1. File size limit (640 KiB), magic, frame size (must be 3840x2160), and SHA-256 allow-list.
+1. File size limit (640 KiB), magic, frame size (must match an allow-listed pack), and SHA-256 allow-list.
 2. `ng_graph_check` (structure, checksum, shader files, bindings, roles, lists, limits).
-3. `ng_graph_open` for 3840x2160 with two added-frame slots.
+3. `ng_graph_open` for the allow-listed pack's own frame size with two added-frame slots.
 4. Direct-Memory work-image headroom check (work images + 64 MiB reserve for the game).
 5. Allocation of the fixed graph part inside the pack shaders' 32-bit address range and
    allocation/clearing of work images; placement and cache flush. For the verified pack
@@ -59,9 +61,9 @@ modifications, and complete-source notes.
   for other generators (OFF/FSR 3.1 FG/MOTION). Prism5 logs the limitation, reports it in
   the degradation status, does not rewrite pack shaders, and does not silently substitute
   another generator.
-- No Flow Scale UI option is exposed: only the verified 50% and 33% reference hashes are trusted.
-- No automatic resolution change is performed. A non-3840x2160 swapchain falls back to
-  original real frames with a clear reason.
+- No Flow Scale UI option is exposed: only exact reference hashes are trusted.
+- No automatic resolution change is performed. The game swapchain must match the pack size;
+  a mismatch keeps original real frames and reports both sizes.
 
 ## History reset and format changes
 

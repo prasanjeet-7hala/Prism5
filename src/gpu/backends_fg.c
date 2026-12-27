@@ -1173,7 +1173,7 @@ static int fg_lsfg_desc_to_image(const OptiGfx10Desc *d,
                                  uint8_t              swap_hdr,
                                  struct ng_image     *out) {
     uint64_t addr;
-    if (!d || !out || !d->valid || w != OPTI_LSFG4_FRAME_W || h != OPTI_LSFG4_FRAME_H) {
+    if (!d || !out || !d->valid || w == 0u || h == 0u) {
         return -1;
     }
     if (opti_tsharp_width(d->words) != w || opti_tsharp_height(d->words) != h) {
@@ -1223,10 +1223,11 @@ static uint32_t fg_lsfg_prepare_swapchain_block(OptiFgState           *st,
     if (token == 0u) {
         return 0u;
     }
-    if (swap_w != OPTI_LSFG4_FRAME_W || swap_h != OPTI_LSFG4_FRAME_H) {
+    if (!opti_lsfg4_ready(st->lsfg)) {
         return 0u;
     }
-    if (!opti_lsfg4_ready(st->lsfg)) {
+    if (swap_w != opti_lsfg4_frame_width(st->lsfg) ||
+        swap_h != opti_lsfg4_frame_height(st->lsfg)) {
         return 0u;
     }
     if (fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older) != 0 ||
@@ -1978,6 +1979,16 @@ void opti_gpu_fg_status_text(const void *state, char *buf, size_t cap) {
 int opti_gpu_fg_is_lsfg(const void *state) {
     const OptiFgState *st = (const OptiFgState *)state;
     return (st && st->mode == (uint32_t)OPTI_FG_LSFG) ? 1 : 0;
+}
+
+void opti_gpu_fg_lsfg_dimensions(const void *state, uint32_t *width, uint32_t *height) {
+    const OptiFgState *st = (const OptiFgState *)state;
+    if (width) {
+        *width = (st && st->lsfg) ? opti_lsfg4_frame_width(st->lsfg) : 0u;
+    }
+    if (height) {
+        *height = (st && st->lsfg) ? opti_lsfg4_frame_height(st->lsfg) : 0u;
+    }
 }
 
 #ifndef __PROSPERO__

@@ -22,9 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Only packs listed here are accepted. These are the verified 3840x2160
- * reference packs at flow scales 50% and 33%. No other pack/hash is trusted
- * implicitly; Flow Scale is intentionally not exposed as a UI knob. */
+/* Only exact, verified pack bytes are accepted. The 2560x1440 entry is the
+ * user-supplied builder pack validated for this Prism5 build. */
 static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
     {
         0x7cu, 0x1cu, 0xb4u, 0x6eu, 0xcbu, 0xb1u, 0x2cu, 0x69u,
@@ -37,6 +36,12 @@ static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
         0xb8u, 0xf5u, 0x7bu, 0xf0u, 0xb6u, 0xd6u, 0x09u, 0xa6u,
         0x45u, 0xf1u, 0x2du, 0xdcu, 0xd3u, 0xd4u, 0x58u, 0x56u,
         0x0au, 0x2au, 0x09u, 0x8eu, 0xa6u, 0x94u, 0x60u, 0x3du
+    },
+    {
+        0x53u, 0xefu, 0x35u, 0x6cu, 0x56u, 0x26u, 0xd4u, 0x74u,
+        0x06u, 0xb6u, 0x3cu, 0xb1u, 0xfa, 0x83u, 0x68u, 0x49u,
+        0x00u, 0x16u, 0xedu, 0x2du, 0xffu, 0x0du, 0x7au, 0xf1u,
+        0x62u, 0x16u, 0x0fu, 0xb7u, 0x01u, 0x00u, 0x22u, 0xf5u
     }
 };
 
@@ -49,6 +54,8 @@ struct OptiLsfg4 {
 
     uint8_t       *file;
     uint32_t       file_bytes;
+    uint32_t       frame_w;
+    uint32_t       frame_h;
     struct ng_graph graph;
     int            graph_open;
 
@@ -151,6 +158,8 @@ static void lsfg_release_resources(OptiLsfg4 *s) {
     free(s->file);
     s->file            = NULL;
     s->file_bytes      = 0u;
+    s->frame_w         = 0u;
+    s->frame_h         = 0u;
     s->fixed_cpu       = NULL;
     s->fixed_bytes     = 0u;
     s->fixed_cap       = 0u;
@@ -214,7 +223,7 @@ void opti_lsfg4_format_status(const OptiLsfg4 *s, char *buf, size_t cap) {
     }
     if (s->reason == OPTI_LSFG4_OK) {
         snprintf(buf, cap, "LSFG4: ready (%ux%u, %u passes, work %u MiB, file %u bytes)",
-                 OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H, (unsigned)s->passes_per_frame,
+                 (unsigned)s->frame_w, (unsigned)s->frame_h, (unsigned)s->passes_per_frame,
                  (unsigned)(s->work_bytes >> 20), (unsigned)s->file_bytes);
     } else {
         snprintf(buf, cap, "LSFG4 unavailable: %s%s%s (%u MiB work available)",
@@ -226,6 +235,8 @@ void opti_lsfg4_format_status(const OptiLsfg4 *s, char *buf, size_t cap) {
 }
 
 uint32_t opti_lsfg4_graph_passes(const OptiLsfg4 *s) { return s ? s->passes_per_frame : 0u; }
+uint32_t opti_lsfg4_frame_width(const OptiLsfg4 *s) { return s ? s->frame_w : 0u; }
+uint32_t opti_lsfg4_frame_height(const OptiLsfg4 *s) { return s ? s->frame_h : 0u; }
 uint32_t opti_lsfg4_max_words(const OptiLsfg4 *s)      { return s ? s->max_words : 0u; }
 uint32_t opti_lsfg4_max_adds(const OptiLsfg4 *s)       { return s ? s->max_adds : 0u; }
 uint64_t opti_lsfg4_work_bytes(const OptiLsfg4 *s)     { return s ? s->work_bytes : 0u; }
@@ -503,7 +514,7 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
     }
     if (!allowed) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_UNTRUSTED_HASH,
-                         "use the verified 3840x2160 50% reference pack");
+                         "pack hash is not a verified reference pack");
     }
     if (len < sizeof(struct ngp_header)) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_BAD_PACK, "truncated header");
@@ -523,7 +534,7 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
     }
     if (h->frame_w != frame_w || h->frame_h != frame_h) {
         free(file_copy);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_WRONG_SIZE, "pack must be 3840x2160");
+        return lsfg_fail(s, OPTI_LSFG4_ERR_WRONG_SIZE, "pack dimensions do not match the selected frame size");
     }
     rc = ng_graph_check(file_copy, len);
     if (rc != 0) {
@@ -548,6 +559,8 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
     }
     s->file       = file_copy;
     s->file_bytes = (uint32_t)len;
+    s->frame_w    = frame_w;
+    s->frame_h    = frame_h;
     s->graph_open = 1;
 
     /* 2. Allocate and place the GPU fixed part only after structural checks. */
@@ -734,8 +747,20 @@ static int lsfg_read_file(OptiLsfg4 *s, const char *path) {
         free(buf);
         return lsfg_fail(s, OPTI_LSFG4_ERR_TOO_LARGE, "file exceeds 640 KiB limit");
     }
-    rc = lsfg_open_and_place(s, buf, (uint32_t)n, NULL, OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H,
+    {
+        uint32_t frame_w = OPTI_LSFG4_FRAME_W;
+        uint32_t frame_h = OPTI_LSFG4_FRAME_H;
+        if (n >= sizeof(struct ngp_header)) {
+            const struct ngp_header *h = (const struct ngp_header *)(const void *)buf;
+            if ((h->frame_w == 2560u && h->frame_h == 1440u) ||
+                (h->frame_w == OPTI_LSFG4_FRAME_W && h->frame_h == OPTI_LSFG4_FRAME_H)) {
+                frame_w = h->frame_w;
+                frame_h = h->frame_h;
+            }
+        }
+        rc = lsfg_open_and_place(s, buf, (uint32_t)n, NULL, frame_w, frame_h,
                              OPTI_LSFG4_WORK_RESERVE, NULL, 0u, NULL, 0u);
+    }
     free(buf);
     return rc;
 }

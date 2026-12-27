@@ -599,6 +599,7 @@ int      opti_gpu_fg_lsfg_begin_frame(void *fg_state, uint64_t token, int restar
 void     opti_gpu_fg_lsfg_abort_frame(void *fg_state);
 void     opti_gpu_fg_status_text(const void *state, char *buf, size_t cap);
 int      opti_gpu_fg_is_lsfg(const void *state);
+void     opti_gpu_fg_lsfg_dimensions(const void *state, uint32_t *width, uint32_t *height);
 #ifndef __PROSPERO__
 int      opti_gpu_fg_lsfg_test_load(void *fg_state,
                                     const void *data, size_t len,

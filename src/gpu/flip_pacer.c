@@ -6695,6 +6695,20 @@ static int pacer_other_display(const OptiFlipPacer *p, int32_t handle) {
     return registered >= 0 && registered != handle;
 }
 
+static void pacer_read_resolution_status(const OptiFlipPacer *p, int32_t handle,
+                                         uint32_t *width, uint32_t *height) {
+    uint32_t res[16];
+    if (width) *width = 0u;
+    if (height) *height = 0u;
+    if (!p || handle < 0 || !p->ops.vo_get_res_status) return;
+    memset(res, 0, sizeof(res));
+    if (p->ops.vo_get_res_status(handle, res) == 0 &&
+        res[0] >= 640u && res[0] <= 7680u && res[1] >= 360u && res[1] <= 4320u) {
+        if (width) *width = res[0];
+        if (height) *height = res[1];
+    }
+}
+
 int32_t opti_flip_pacer_on_configure_output(OptiFlipPacer *p,
                                             int32_t        handle,
                                             uint32_t       mode,
@@ -6727,6 +6741,9 @@ int32_t opti_flip_pacer_on_configure_output(OptiFlipPacer *p,
         mode != 15u && handle >= 0 && orig_fn != NULL) {
         int32_t  sup      = 0;
         uint32_t promoted = 0u;
+        uint32_t before_w = 0u, before_h = 0u, after_w = 0u, after_h = 0u;
+
+        pacer_read_resolution_status(p, handle, &before_w, &before_h);
 
         /* 1. Try mode 15 preserving the game's exact HDR/VRR option pointers (a, b, c) */
         if (supp_fn != NULL) {
@@ -6756,23 +6773,29 @@ int32_t opti_flip_pacer_on_configure_output(OptiFlipPacer *p,
             __atomic_store_n(&p->game_last_cfg_mode, mode, __ATOMIC_RELEASE);
             __atomic_store_n(&p->hdmi_120hz_forced, 1u, __ATOMIC_RELEASE);
             pacer_on_120hz_configured(p);
+            pacer_read_resolution_status(p, handle, &after_w, &after_h);
             if (__atomic_exchange_n(&p->cfg_hook_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
                 opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                               "vo_configure_output: h=%d game_mode=%u opt=%u/%u/%u -> promoted=%u sup=%d rc=0x%08x",
+                               "vo_configure_output: h=%d game_mode=%u opt=%u/%u/%u -> promoted=%u sup=%d rc=0x%08x resolution=%ux%u->%ux%u",
                                (int)handle, (unsigned)mode,
                                a ? 1u : 0u, b ? 1u : 0u, c ? 1u : 0u,
-                               (unsigned)promoted, (int)sup, (unsigned)rc);
+                               (unsigned)promoted, (int)sup, (unsigned)rc,
+                               (unsigned)before_w, (unsigned)before_h,
+                               (unsigned)after_w, (unsigned)after_h);
             }
             return rc;
         }
         /* Fail-closed: transparently forward the game's original ConfigureOutput call */
         rc = orig_fn(handle, mode, a, b, c);
+        pacer_read_resolution_status(p, handle, &after_w, &after_h);
         if (__atomic_exchange_n(&p->cfg_hook_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                           "vo_configure_output: h=%d game_mode=%u opt=%u/%u/%u -> promoted=0 sup=%d rc=0x%08x",
+                           "vo_configure_output: h=%d game_mode=%u opt=%u/%u/%u -> promoted=0 sup=%d rc=0x%08x resolution=%ux%u->%ux%u",
                            (int)handle, (unsigned)mode,
                            a ? 1u : 0u, b ? 1u : 0u, c ? 1u : 0u,
-                           (int)sup, (unsigned)rc);
+                           (int)sup, (unsigned)rc,
+                           (unsigned)before_w, (unsigned)before_h,
+                           (unsigned)after_w, (unsigned)after_h);
         }
     } else {
         rc = orig_fn ? orig_fn(handle, mode, a, b, c) : -1;

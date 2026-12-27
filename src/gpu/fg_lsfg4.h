@@ -118,6 +118,8 @@ const char *opti_lsfg4_reason_name(OptiLsfg4Reason reason);
 void       opti_lsfg4_format_status(const OptiLsfg4 *s, char *buf, size_t cap);
 
 uint32_t   opti_lsfg4_graph_passes(const OptiLsfg4 *s);
+uint32_t   opti_lsfg4_frame_width(const OptiLsfg4 *s);
+uint32_t   opti_lsfg4_frame_height(const OptiLsfg4 *s);
 uint32_t   opti_lsfg4_max_words(const OptiLsfg4 *s);
 uint32_t   opti_lsfg4_max_adds(const OptiLsfg4 *s);
 uint64_t   opti_lsfg4_work_bytes(const OptiLsfg4 *s);

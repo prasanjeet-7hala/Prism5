@@ -2147,15 +2147,19 @@ prepare_swap_fg:
                 }
                 if (is_lsfg && pipe->fg_state) {
                     char st[128];
+                    uint32_t pack_w = 0u, pack_h = 0u;
                     opti_gpu_fg_status_text(pipe->fg_state, st, sizeof(st));
+                    opti_gpu_fg_lsfg_dimensions(pipe->fg_state, &pack_w, &pack_h);
                     snprintf(pipe->lsfg_status, sizeof(pipe->lsfg_status), "%s", st);
                     if (st[0] && strstr(st, "unavailable")) {
                         set_preserved_frames_reason(pipe->last_degradation_reason,
                                                     sizeof(pipe->last_degradation_reason), st);
-                    } else if (have_swap && (swap_w != OPTI_LSFG4_FRAME_W || swap_h != OPTI_LSFG4_FRAME_H)) {
+                    } else if (have_swap && pack_w > 0u && pack_h > 0u &&
+                               (swap_w != pack_w || swap_h != pack_h)) {
                         char mismatch[96];
                         snprintf(mismatch, sizeof(mismatch),
-                                 "LSFG 4 needs 3840x2160 swapchain (got %ux%u)",
+                                 "LSFG 4 pack is %ux%u; swapchain is %ux%u",
+                                 (unsigned)pack_w, (unsigned)pack_h,
                                  (unsigned)swap_w, (unsigned)swap_h);
                         set_preserved_frames_reason(pipe->last_degradation_reason,
                                                     sizeof(pipe->last_degradation_reason), mismatch);
