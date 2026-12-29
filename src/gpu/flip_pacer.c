@@ -886,13 +886,12 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_success, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_fail, __ATOMIC_RELAXED));
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                           "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu sf=%llu",
+                           "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu",
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_ready, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_candidate, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_preflight, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_adds_zero, __ATOMIC_RELAXED),
-                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_wait_fail, __ATOMIC_RELAXED),
-                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_stage_full, __ATOMIC_RELAXED));
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_wait_fail, __ATOMIC_RELAXED));
         }
     }
 }
@@ -2831,7 +2830,7 @@ static int pacer_lsfg_slot_matches(const OptiFlipPacer *p,
 
 /* Submits pre-recorded swapchain FG PM4 block via sceAgcDriverSubmitDcb for non-AGC
  * sceVideoOutSubmitFlip games OR AGC inline headroom/layout fallback (runs on Present Worker;
- * lazily allocates a four-slot DM ring). */
+ * lazily allocates 2x64 KiB DM ring). */
 static void pacer_vo_submit_swap_fg_worker(OptiFlipPacer *p,
                                            OptiFlipSlot  *slot,
                                            uint64_t       label_va,
@@ -5195,9 +5194,6 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         }
     }
     if (slot_i < 0) {
-        if (is_lsfg) {
-            __atomic_fetch_add(&p->stat_lsfg_hook_stage_full, 1u, __ATOMIC_RELAXED);
-        }
         return 0;
     }
 
@@ -5586,7 +5582,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     /* Small-DCB handling (e.g. Cyberpunk 2077 room=120 vs n=2361 dwords):
      * 1. First run a bounded 1..4 frame read-only passthrough probe to confirm the present DCB
      *    passes through our render-thread SubmitDcb/SubmitMultiDcbs hook (ZERO hijack/slowdown!).
-     * 2. Once verified & WB_ONION staging slots are ready, stage swap_fg + closing
+     * 2. Once verified & 2x64 KiB WB_ONION staging slots are ready, stage swap_fg + closing
      *    RELEASE_MEM into a top-level IB1 appended on the exact same render thread immediately
      *    after the game's present DCB (zero cross-thread race, 100% B8-safe!).
      * 3. If the probe never observes the present DCB (or DMEM/submit fails), stay in permanent
