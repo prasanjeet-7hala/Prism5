@@ -862,17 +862,25 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
         const uint64_t real_count = __atomic_load_n(&p->stat_real_presented, __ATOMIC_RELAXED);
         if (real_count != 0u && (real_count % 120u) == 0u) {
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                           "fg_drop_diag: real=%llu gen=%llu injected=%llu catchup=%llu no_block=%llu label=%llu guard=%llu buf_busy=%llu submit=%llu pace_cancel=%llu",
+                           "fg_drop_diag: real=%llu gen=%llu injected=%llu catchup=%llu no_block=%llu no_count=%llu no_buf=%llu label=%llu guard=%llu buf_busy=%llu submit=%llu pace_cancel=%llu lsfg_defer={ready:%llu,claim:%llu,reader:%llu,reconfig:%llu,published:%llu} started=%llu",
                            (unsigned long long)real_count,
                            (unsigned long long)__atomic_load_n(&p->stat_fg_presented, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_flip_fg_injected, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_catchup, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_no_block, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_no_count, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_no_buf, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_label, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_guard, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_buf_busy, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_submit, __ATOMIC_RELAXED),
-                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_pace_cancel, __ATOMIC_RELAXED));
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_pace_cancel, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_ready_gen, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_claims, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_readers, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_reconfig, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_published, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_update_started, __ATOMIC_RELAXED));
         }
     }
 }
@@ -3209,6 +3217,12 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                    (slot.gen_buf_idx >= 0);
         if (slot.gen_count == 0u || slot.gen_buf_idx < 0) {
             __atomic_fetch_add(&p->stat_fg_skip_no_block, 1u, __ATOMIC_RELAXED);
+            if (slot.gen_count == 0u) {
+                __atomic_fetch_add(&p->stat_fg_skip_no_count, 1u, __ATOMIC_RELAXED);
+            }
+            if (slot.gen_buf_idx < 0) {
+                __atomic_fetch_add(&p->stat_fg_skip_no_buf, 1u, __ATOMIC_RELAXED);
+            }
         } else if (label_timed_out) {
             __atomic_fetch_add(&p->stat_fg_skip_label, 1u, __ATOMIC_RELAXED);
         } else if (!pacer_gen_submit_allowed(p)) {
@@ -4162,6 +4176,10 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
     uint32_t i;
     uint32_t rot;
     uint64_t gen;
+    uint64_t ready_gen;
+    uint32_t claims;
+    uint32_t readers;
+    uint32_t reconfig;
     if (!p) {
         return 0;
     }
@@ -4174,10 +4192,23 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
      * without spinning or clearing so the hook can always read its block. A
      * legacy (non-LSFG) ready block may be replaced when the active generator
      * switches to LSFG. */
-    if (__atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST) != 0u ||
-        __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST) != 0u ||
-        __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST) > 0 ||
-        __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u) {
+    ready_gen = __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST);
+    claims    = __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST);
+    readers   = __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST);
+    reconfig  = __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE);
+    if (ready_gen != 0u || claims != 0u || readers > 0u || reconfig != 0u) {
+        if (ready_gen != 0u) {
+            __atomic_fetch_add(&p->stat_lsfg_defer_ready_gen, 1u, __ATOMIC_RELAXED);
+        }
+        if (claims != 0u) {
+            __atomic_fetch_add(&p->stat_lsfg_defer_claims, 1u, __ATOMIC_RELAXED);
+        }
+        if (readers > 0u) {
+            __atomic_fetch_add(&p->stat_lsfg_defer_readers, 1u, __ATOMIC_RELAXED);
+        }
+        if (reconfig != 0u) {
+            __atomic_fetch_add(&p->stat_lsfg_defer_reconfig, 1u, __ATOMIC_RELAXED);
+        }
         return 0;
     }
     {
@@ -4185,6 +4216,7 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
             __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_SEQ_CST) != 0u) {
             if (built_mode == (uint32_t)OPTI_FG_LSFG) {
+                __atomic_fetch_add(&p->stat_lsfg_defer_published, 1u, __ATOMIC_RELAXED);
                 return 0; /* unconsumed LSFG publication is protected until claimed */
             }
             __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
@@ -4200,6 +4232,7 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
     }
     __atomic_store_n(&p->swap_fg_min_words, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->swap_fg_out_parity, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&p->stat_lsfg_update_started, 1u, __ATOMIC_RELAXED);
     p->swap_fg_building_order_gen = __atomic_load_n(&p->swap_order_gen, __ATOMIC_ACQUIRE);
     p->swap_fg_rot_count = (uint8_t)OPTI_FLIP_SWAP_FG_PARITIES;
     gen = __atomic_add_fetch(&p->lsfg_block_gen, 1u, __ATOMIC_ACQ_REL);
