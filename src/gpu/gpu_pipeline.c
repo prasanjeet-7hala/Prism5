@@ -2006,6 +2006,7 @@ prepare_swap_fg:
                     uint32_t       cur;
                     uint32_t       rot;
                     uint32_t       built_ok  = 0u;
+                    uint64_t       lsfg_injected_before_publish = 0u;
                     const uint32_t rot_count = (is_lsfg && !want_x3 &&
                                                 sc_count >= OPTI_FLIP_SCANOUT_4BUF)
                                                    ? ((sc_count >= OPTI_FLIP_SCANOUT_COUNT) ? 3u : 2u)
@@ -2143,6 +2144,16 @@ prepare_swap_fg:
                                 sizeof(pipe->last_degradation_reason),
                                 "LSFG 4 block build failed (swapchain descriptors)");
                         }
+                        /* Snapshot before publication. Once commit exposes the
+                         * new generation, the flip hook may inject it before
+                         * this worker stores its baseline. Sampling afterward
+                         * would misclassify that successful injection as the
+                         * previous block's count and restart LSFG next frame. */
+                        if (is_lsfg) {
+                            lsfg_injected_before_publish =
+                                __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected,
+                                                __ATOMIC_ACQUIRE);
+                        }
                         opti_flip_pacer_commit_swap_fg_update(
                             pipe->flip_pacer,
                             swap_gen,
@@ -2156,8 +2167,7 @@ prepare_swap_fg:
                         if (is_lsfg && built_ok > 0u) {
                             __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_success, 1u, __ATOMIC_RELAXED);
                             pipe->lsfg_built_token    = lsfg_token;
-                            pipe->lsfg_built_injected =
-                                __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected, __ATOMIC_ACQUIRE);
+                            pipe->lsfg_built_injected = lsfg_injected_before_publish;
                             pipe->lsfg_last_swap_gen  = swap_gen;
                             pipe->lsfg_last_order_gen = order_gen;
                             pipe->lsfg_last_cfg_hash  = fg_cfg_hash;
