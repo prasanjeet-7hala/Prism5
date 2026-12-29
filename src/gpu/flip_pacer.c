@@ -862,7 +862,7 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
         const uint64_t real_count = __atomic_load_n(&p->stat_real_presented, __ATOMIC_RELAXED);
         if (real_count != 0u && (real_count % 120u) == 0u) {
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                           "fg_drop_diag: real=%llu gen=%llu injected=%llu catchup=%llu no_block=%llu no_count=%llu no_buf=%llu label=%llu guard=%llu buf_busy=%llu submit=%llu pace_cancel=%llu lsfg_defer={ready:%llu,claim:%llu,reader:%llu,reconfig:%llu,published:%llu} started=%llu",
+                           "fgd r=%llu g=%llu inj=%llu ca=%llu nb=%llu cnt=%llu buf=%llu lb=%llu gd=%llu busy=%llu sub=%llu pc=%llu",
                            (unsigned long long)real_count,
                            (unsigned long long)__atomic_load_n(&p->stat_fg_presented, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_flip_fg_injected, __ATOMIC_RELAXED),
@@ -874,13 +874,17 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_guard, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_buf_busy, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_fg_skip_submit, __ATOMIC_RELAXED),
-                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_pace_cancel, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_pace_cancel, __ATOMIC_RELAXED));
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                           "lsfg_gate r=%llu c=%llu rd=%llu cfg=%llu pub=%llu start=%llu ok=%llu fail=%llu",
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_ready_gen, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_claims, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_readers, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_reconfig, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_defer_published, __ATOMIC_RELAXED),
-                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_update_started, __ATOMIC_RELAXED));
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_update_started, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_success, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_fail, __ATOMIC_RELAXED));
         }
     }
 }

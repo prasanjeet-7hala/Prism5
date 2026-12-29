@@ -2027,6 +2027,7 @@ prepare_swap_fg:
                     if (update_ok && is_lsfg &&
                         !opti_gpu_fg_lsfg_begin_frame(pipe->fg_state, lsfg_token, lsfg_restart,
                                                       swap_hdr, eff_mult)) {
+                        __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_fail, 1u, __ATOMIC_RELAXED);
                         opti_gpu_fg_lsfg_abort_frame(pipe->fg_state);
                     } else if (update_ok) {
                         for (cur = 0u; cur < swap_buf_count && cur < OPTI_FLIP_MAX_SWAP_BUFS; ++cur) {
@@ -2135,6 +2136,7 @@ prepare_swap_fg:
                             }
                         }
                         if (is_lsfg && built_ok == 0u) {
+                            __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_fail, 1u, __ATOMIC_RELAXED);
                             opti_gpu_fg_lsfg_abort_frame(pipe->fg_state);
                             set_preserved_frames_reason(
                                 pipe->last_degradation_reason,
@@ -2152,6 +2154,7 @@ prepare_swap_fg:
                             is_lsfg ? (uint8_t)(built_ok > 0u ? 1u : 0u)
                                     : (uint8_t)(built_ok == expect_n ? 1u : 0u));
                         if (is_lsfg && built_ok > 0u) {
+                            __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_success, 1u, __ATOMIC_RELAXED);
                             pipe->lsfg_built_token    = lsfg_token;
                             pipe->lsfg_built_injected =
                                 __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected, __ATOMIC_ACQUIRE);
