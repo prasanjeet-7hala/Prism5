@@ -1893,9 +1893,9 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
 
 prepare_swap_fg:
     /* Pre-record post-tonemap swapchain FG inline PM4 blocks with immutable owned real-frame
-     * copies (x2: [0,1] <-> [2,3]; x3: 4-buffer rotation [0,1,2]->[3,0,1]->[2,3,0]->[1,2,3])
-     * so Present Worker NEVER flips live game_buf(0/1) directly and NEVER overwrites an
-     * actively scanning HDMI buffer! Gracefully falls back to 2-buf x2 if < 4 scanout bufs. */
+     * copies so Present Worker NEVER flips live game_buf(0/1) directly and NEVER overwrites an
+     * actively scanning HDMI buffer. LSFG x2 keeps its variant matrix small enough to publish
+     * each real-frame step on time; idle checks still protect every selected scanout buffer. */
     if (pipe->flip_pacer) {
         if (pipe->fg && pipe->fg_mode != (uint32_t)OPTI_FG_OFF && have_swap && swap_buf_count >= 2u &&
             !__atomic_load_n(&pipe->flip_pacer->gpu_fault_paused, __ATOMIC_ACQUIRE)) {
@@ -2008,7 +2008,7 @@ prepare_swap_fg:
                     uint32_t       built_ok  = 0u;
                     const uint32_t rot_count = (is_lsfg && !want_x3 &&
                                                 sc_count >= OPTI_FLIP_SCANOUT_4BUF)
-                                                   ? OPTI_FLIP_SWAP_FG_ROTATIONS
+                                                   ? ((sc_count >= OPTI_FLIP_SCANOUT_COUNT) ? 3u : 2u)
                                                    : (want_x3
                                                           ? ((sc_count >= OPTI_FLIP_SCANOUT_COUNT)
                                                                  ? 2u
@@ -2049,9 +2049,11 @@ prepare_swap_fg:
 
                                 if (is_lsfg && !want_x3 &&
                                     sc_count >= OPTI_FLIP_SCANOUT_4BUF) {
-                                    /* LSFG x2 has no owned real-copy output. Use every
-                                     * registered buffer as a generated-frame rotation. */
-                                    out_idx0 = rot;
+                                    /* Keep LSFG's per-frame command matrix compact: two
+                                     * disjoint generated buffers for 4-buffer registration,
+                                     * three for 6-buffer registration. The pacer still checks
+                                     * each target for GPU and HDMI idleness before use. */
+                                    out_idx0 = rot * 2u;
                                 } else if (want_x3 && sc_count >= OPTI_FLIP_SCANOUT_COUNT) {
                                     /* 6-buffer 2 completely disjoint x3 triples: rot0:[0,1,2], rot1:[3,4,5] */
                                     const uint32_t base = rot * 3u;

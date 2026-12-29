@@ -4769,9 +4769,8 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
      * into buffers queued for scanout. Keep other generators at the tighter
      * limit. */
     const uint64_t max_in_flight =
-        (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF &&
-         p->swap_fg_rot_count >= OPTI_FLIP_SWAP_FG_ROTATIONS)
-            ? 3u
+        (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF && p->swap_fg_rot_count >= 2u)
+            ? ((p->swap_fg_rot_count >= 3u) ? 3u : 2u)
             : ((nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u)
                    ? (is_lsfg ? 3u : 2u)
                    : 1u);
@@ -5021,9 +5020,8 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     const uint8_t  cut           = __atomic_exchange_n(&p->cut_reset_pending, 0u, __ATOMIC_ACQ_REL);
     const uint32_t nb_owned      = __atomic_load_n(&p->gen_buf_count, __ATOMIC_ACQUIRE);
     const uint64_t max_in_flight =
-        (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF &&
-         p->swap_fg_rot_count >= OPTI_FLIP_SWAP_FG_ROTATIONS)
-            ? 3u
+        (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF && p->swap_fg_rot_count >= 2u)
+            ? ((p->swap_fg_rot_count >= 3u) ? 3u : 2u)
             : ((nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u) ? 2u : 1u);
     int32_t        slot_i        = -1;
     int32_t        cand_b0       = -1;
@@ -6057,9 +6055,8 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
             const int      is_lsfg       =
                 (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG);
             const uint64_t max_in_flight =
-                (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF &&
-                 p->swap_fg_rot_count >= OPTI_FLIP_SWAP_FG_ROTATIONS)
-                    ? 3u
+                (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF && p->swap_fg_rot_count >= 2u)
+                    ? ((p->swap_fg_rot_count >= 3u) ? 3u : 2u)
                     : ((nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u)
                            ? (is_lsfg ? 3u : 2u)
                            : 1u);
