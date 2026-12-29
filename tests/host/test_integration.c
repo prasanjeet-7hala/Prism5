@@ -10073,7 +10073,7 @@ static void lsfg4_handoff_race_case(int vo_mode) {
     assert(g_lsfg_race_steps_before == 1u && g_lsfg_race_steps_after == 1u);
     assert(g_lsfg_race_restarts_after == 0u);
     assert(g_lsfg_race_claims_before == 0u && g_lsfg_race_claims_after == 0u);
-    assert(g_lsfg_race_ready_gen_before == 0u && g_lsfg_race_ready_gen_after == 0u);
+    assert(g_lsfg_race_ready_gen_before == gen1 && g_lsfg_race_ready_gen_after == gen1);
     assert(g_lsfg_race_consumed_after == 0u);
     if (vo_mode) {
         assert(pacer.swap_fg_ready == 1u);
