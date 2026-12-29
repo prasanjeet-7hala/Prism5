@@ -5014,15 +5014,12 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
 
     if (need_wait) {
-        /* Release both protections during the vblank wait. The chosen buffer
-         * is only a candidate; reacquire and revalidate the ready generation. */
-        if (is_lsfg && lsfg_gen != 0u) {
-            pacer_lsfg_retire_claim(p, lsfg_gen);
-            lsfg_gen = 0u;
-            if (lsfg_gen_io) {
-                *lsfg_gen_io = 0u;
-            }
-        }
+        /* Keep the claimed LSFG generation alive while waiting. The scanout
+         * candidate may become idle at VBlank; dropping the claim here would
+         * discard the only ready block and make this flip depend on a newer
+         * worker publication that may not exist yet. swap_fg_readers is still
+         * released so reconfiguration can proceed; the second pass below
+         * revalidates the generation and target buffers before copying. */
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
             if (is_lsfg) {
                 __atomic_fetch_add(&p->stat_lsfg_hook_wait_fail, 1u, __ATOMIC_RELAXED);
@@ -5032,16 +5029,6 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
         pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
         cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
-        if (is_lsfg) {
-            lsfg_gen = pacer_lsfg_claim_ready(p);
-            if (lsfg_gen_io) {
-                *lsfg_gen_io = lsfg_gen;
-            }
-            if (lsfg_gen == 0u) {
-                __atomic_fetch_add(&p->stat_lsfg_hook_no_ready, 1u, __ATOMIC_RELAXED);
-                return 0;
-            }
-        }
     }
 
     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
@@ -5315,13 +5302,8 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
 
     if (need_wait) {
-        if (is_lsfg && lsfg_gen != 0u) {
-            pacer_lsfg_retire_claim(p, lsfg_gen);
-            lsfg_gen = 0u;
-            if (lsfg_gen_io) {
-                *lsfg_gen_io = 0u;
-            }
-        }
+        /* Preserve this generation across the VBlank wait and revalidate its
+         * selected rotation below. Retiring it here loses a ready LSFG frame. */
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
             if (is_lsfg) {
                 __atomic_fetch_add(&p->stat_lsfg_hook_wait_fail, 1u, __ATOMIC_RELAXED);
@@ -5331,16 +5313,6 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
         pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
         cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
-        if (is_lsfg) {
-            lsfg_gen = pacer_lsfg_claim_ready(p);
-            if (lsfg_gen_io) {
-                *lsfg_gen_io = lsfg_gen;
-            }
-            if (lsfg_gen == 0u) {
-                __atomic_fetch_add(&p->stat_lsfg_hook_no_ready, 1u, __ATOMIC_RELAXED);
-                return 0;
-            }
-        }
     }
 
     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
@@ -6440,14 +6412,9 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
                 }
                 __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
 
-                if (need_wait) {
-                    /* The ready-block claim protects the matrix only. The wait can
-                     * span a vblank, so let the worker publish a newer block. */
-                    if (is_lsfg && lsfg_gen != 0u) {
-                        pacer_lsfg_retire_claim(p, lsfg_gen);
-                        lsfg_gen = 0u;
-                    }
-                }
+                /* Keep this generation claimed while the candidate buffer
+                 * retires. The second pass rechecks the same block after
+                 * VBlank instead of consuming a newer publication. */
                 if (need_wait &&
                     pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb) &&
                     __atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) &&
@@ -6457,14 +6424,11 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
                     !__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE) &&
                     __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) == 0u &&
                     __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) == sgen0) {
-                    /* Pass 2: re-snapshot VideoOut status outside swap_fg_readers & claim newly idle rotation */
+                    /* Pass 2: re-snapshot VideoOut status outside swap_fg_readers,
+                     * then revalidate the same generation and newly idle rotation. */
                     vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
                     pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
                     cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
-
-                    if (is_lsfg) {
-                        lsfg_gen = pacer_lsfg_claim_ready(p);
-                    }
 
                     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
                     if ((!is_lsfg || lsfg_gen != 0u) &&
