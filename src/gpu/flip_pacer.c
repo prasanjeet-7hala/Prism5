@@ -5507,6 +5507,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const int empty_x2 = p->cfg.empty_present && !cb_chk->bottom && !cb_chk->top &&
                 !cb_chk->down && !__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2;
+            /* PBZ's empty-present probe may pass through before the normal
+             * matrix-read path. Retire its already-published block here so
+             * the next token can build; ordinary titles claim at matrix read. */
+            if ((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && lsfg_gen == 0u) {
+                lsfg_gen = pacer_lsfg_claim_ready(p);
+            }
             if ((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && p->ops.agc_release_mem && !cb_chk->up &&
                 pacer_pbz_empty_fg_eligible(p) &&
                 !__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) &&
