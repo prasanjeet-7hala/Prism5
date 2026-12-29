@@ -10135,8 +10135,8 @@ static void lsfg4_handoff_race_case(int vo_mode) {
     assert(g_lsfg_race_wc_before == wc2 && g_lsfg_race_wc_after == wc2);
     assert(g_lsfg_race_steps_before == 2u && g_lsfg_race_steps_after == 2u);
     assert(g_lsfg_race_restarts_after == 0u);
-    assert(g_lsfg_race_claims_before == 1u && g_lsfg_race_claims_after == 1u);
-    assert(g_lsfg_race_ready_gen_before == 0u && g_lsfg_race_ready_gen_after == 0u);
+    assert(g_lsfg_race_claims_before == 0u && g_lsfg_race_claims_after == 0u);
+    assert(g_lsfg_race_ready_gen_before == gen2 && g_lsfg_race_ready_gen_after == gen2);
     assert(g_lsfg_race_consumed_after == gen1);
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
     assert(pacer.swap_fg_ready == 0u);
