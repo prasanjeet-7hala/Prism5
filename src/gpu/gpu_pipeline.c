@@ -1984,17 +1984,6 @@ prepare_swap_fg:
                     if (lsfg_need) {
                         if (lsfg_reconfig) {
                             lsfg_restart = 1;
-                        } else if (pipe->lsfg_built_token != 0u) {
-                            const uint64_t now_inj =
-                                __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected, __ATOMIC_ACQUIRE);
-                            if (now_inj <= pipe->lsfg_built_injected) {
-                                /* The graph step's real/current pair is still usable after a
-                                 * missed injection. Reset stale GPU history, but let the first
-                                 * recovery step interpolate this pair instead of throwing away
-                                 * another output frame. A real cut/reconfiguration above still
-                                 * gets the conservative real-only prime. */
-                                lsfg_restart = 2;
-                            }
                         }
                     }
                     need_build = lsfg_need;
@@ -2029,6 +2018,23 @@ prepare_swap_fg:
                     const int update_ok = is_lsfg
                                               ? opti_flip_pacer_begin_lsfg_update(pipe->flip_pacer)
                                               : opti_flip_pacer_begin_swap_fg_update(pipe->flip_pacer);
+
+                    /* A transient present claim may retire while
+                     * begin_lsfg_update waits. Sample injection only after the
+                     * claim handoff completes, or a frame injected during that
+                     * wait would still trigger a stale history reset. */
+                    if (update_ok && is_lsfg && lsfg_restart == 0 &&
+                        pipe->lsfg_built_token != 0u) {
+                        const uint64_t now_inj =
+                            __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected,
+                                            __ATOMIC_ACQUIRE);
+                        if (now_inj <= pipe->lsfg_built_injected) {
+                            /* The previous graph step was not handed to the
+                             * present path. Reset stale history and prime this
+                             * real pair for x2 recovery. */
+                            lsfg_restart = 2;
+                        }
+                    }
 
                     if (update_ok && is_lsfg &&
                         !opti_gpu_fg_lsfg_begin_frame(pipe->fg_state, lsfg_token, lsfg_restart,
