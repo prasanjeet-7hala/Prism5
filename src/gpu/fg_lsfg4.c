@@ -79,6 +79,7 @@ struct OptiLsfg4 {
     uint32_t       step_frames_after;
     uint32_t       step_max_adds;
     uint8_t        step_hdr;
+    uint8_t        step_prime_adds;
     uint32_t       next_ring_slot;
     uint32_t       step_variants;
 
@@ -777,6 +778,7 @@ int opti_lsfg4_begin_step(OptiLsfg4 *s, uint64_t token, int restart, uint8_t hdr
     if (s->step_active && s->step_token == token && !restart && !s->force_restart) {
         return 1;
     }
+    s->step_prime_adds = (restart == 2 && multiplier < 3u && !s->force_restart) ? 1u : 0u;
     if (restart || s->force_restart) {
         if (s->steps_built > 0u) {
             s->restarts++;
@@ -811,6 +813,7 @@ void opti_lsfg4_abort_step(OptiLsfg4 *s) {
         return;
     }
     s->step_active   = 0;
+    s->step_prime_adds = 0u;
     s->force_restart = 1;
 }
 
@@ -866,6 +869,12 @@ uint32_t opti_lsfg4_emit_variant(OptiLsfg4 *s,
     s->next_ring_slot = (slot + 1u) % s->graph.ring;
     s->graph.state  = s->step_state_before;
     s->graph.frames = s->step_frames_before;
+    /* A missed submit resets stale GPU history, but the current real pair is
+     * still valid for x2 optical flow. Prime its history and produce that
+     * midpoint in one block. Camera cuts/config resets keep the real-only prime. */
+    if (s->step_prime_adds && count == 1u && s->graph.frames == 0u) {
+        s->graph.frames = 1u;
+    }
     s->graph.place  = (slot + s->graph.ring - 1u) % s->graph.ring;
     n = ng_graph_frame(&s->graph, s->fixed_cpu, (uint64_t)(uintptr_t)s->fixed_cpu, &io);
     if (n == 0u) {

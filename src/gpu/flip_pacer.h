@@ -571,6 +571,13 @@ typedef struct OptiFlipPacer {
     volatile uint64_t   stat_lsfg_hook_adds_zero;
     volatile uint64_t   stat_lsfg_hook_wait_fail;
     volatile uint64_t   stat_lsfg_hook_stage_full;
+    volatile uint64_t   stat_lsfg_hook_source_missing;
+    volatile uint64_t   stat_lsfg_hook_stage_oversize;
+    volatile uint64_t   stat_lsfg_hook_menu_bypass;
+    volatile uint64_t   stat_lsfg_hook_small_dcb;
+    volatile uint64_t   stat_lsfg_hook_inline_reject;
+    volatile uint64_t   stat_lsfg_hook_early_passthrough;
+    volatile uint64_t   stat_lsfg_restart_missed;
     /* 3D upscaler heartbeat for Pause/Options/Map menu FG auto-bypass (lock-free) */
     volatile uint64_t   scene_3d_seq;       /* Incremented on every 3D upscaler hook frame */
     volatile uint64_t   last_flip_3d_seq;   /* Render-thread snapshot of scene_3d_seq at last flip */

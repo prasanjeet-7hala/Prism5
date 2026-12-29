@@ -594,6 +594,8 @@ uint32_t opti_gpu_fg_prepare_swapchain_block_ex2(void                  *fg_state
                                                  uint32_t              *dst_words,
                                                  uint32_t               max_words,
                                                  uint32_t              *adds_out);
+/* restart: 0 continue, 1 reset with real-only prime (cut/reconfigure),
+ *          2 reset after a missed submit and allow x2 recovery interpolation. */
 int      opti_gpu_fg_lsfg_begin_frame(void *fg_state, uint64_t token, int restart,
                                       uint8_t swap_hdr, uint32_t multiplier);
 void     opti_gpu_fg_lsfg_abort_frame(void *fg_state);

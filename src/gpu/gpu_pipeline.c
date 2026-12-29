@@ -1988,7 +1988,12 @@ prepare_swap_fg:
                             const uint64_t now_inj =
                                 __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected, __ATOMIC_ACQUIRE);
                             if (now_inj <= pipe->lsfg_built_injected) {
-                                lsfg_restart = 1; /* previous graph step never reached the GPU */
+                                /* The graph step's real/current pair is still usable after a
+                                 * missed injection. Reset stale GPU history, but let the first
+                                 * recovery step interpolate this pair instead of throwing away
+                                 * another output frame. A real cut/reconfiguration above still
+                                 * gets the conservative real-only prime. */
+                                lsfg_restart = 2;
                             }
                         }
                     }
@@ -2031,6 +2036,10 @@ prepare_swap_fg:
                         __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_fail, 1u, __ATOMIC_RELAXED);
                         opti_gpu_fg_lsfg_abort_frame(pipe->fg_state);
                     } else if (update_ok) {
+                        if (is_lsfg && lsfg_restart == 2) {
+                            __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_restart_missed, 1u,
+                                               __ATOMIC_RELAXED);
+                        }
                         for (cur = 0u; cur < swap_buf_count && cur < OPTI_FLIP_MAX_SWAP_BUFS; ++cur) {
                             const int32_t  obs_prev =
                                 __atomic_load_n(&pipe->flip_pacer->observed_prev_slot[cur], __ATOMIC_ACQUIRE);

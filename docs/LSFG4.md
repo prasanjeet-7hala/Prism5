@@ -73,9 +73,11 @@ Graph history is restarted on:
 - a missed frame or an unconsumed graph step,
 - mode pause/resume, teardown, or backend re-init.
 
-The first graph frame after a restart runs only the REAL history list and never presents
-an unwritten added frame. HDR10 and SDR swapchain descriptors are passed with their real
-format; HDR output remains a hardware-validation item.
+After a camera cut, swapchain/configuration change, or x3 recovery, the first graph frame
+runs only the REAL history list. After a missed submit in x2, the graph still resets stale
+GPU history, then runs the current real pair's flow and midpoint in that same recovery
+block. HDR10 and SDR swapchain descriptors are passed with their real format; HDR output
+remains a hardware-validation item.
 
 ## Command buffer / memory design
 

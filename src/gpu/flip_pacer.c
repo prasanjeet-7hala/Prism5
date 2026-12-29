@@ -886,13 +886,20 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_success, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_fail, __ATOMIC_RELAXED));
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                           "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu sf=%llu",
+                            "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu sf=%llu src=%llu cap=%llu menu=%llu small=%llu inline=%llu early=%llu restart=%llu",
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_ready, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_candidate, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_preflight, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_adds_zero, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_wait_fail, __ATOMIC_RELAXED),
-                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_stage_full, __ATOMIC_RELAXED));
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_stage_full, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_source_missing, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_stage_oversize, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_menu_bypass, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_small_dcb, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_inline_reject, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_early_passthrough, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_restart_missed, __ATOMIC_RELAXED));
         }
     }
 }
@@ -5064,6 +5071,10 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                             uint32_t b;
                             const uint32_t *src_words = pacer_swap_fg_words_ptr(p, cur_slot, rot);
                             if (!src_words) {
+                                if (is_lsfg) {
+                                    __atomic_fetch_add(&p->stat_lsfg_hook_source_missing, 1u,
+                                                       __ATOMIC_RELAXED);
+                                }
                                 fail_code = 3u;
                             } else {
                             memcpy(dst, src_words, (size_t)n * sizeof(uint32_t));
@@ -5114,6 +5125,9 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                 fail_code = 4u; /* Invalid/non-standard AGC CB header pointers */
             }
             if (!injected) {
+                if (is_lsfg) {
+                    __atomic_fetch_add(&p->stat_lsfg_hook_inline_reject, 1u, __ATOMIC_RELAXED);
+                }
                 pacer_note_fg_reject_rt(p, fail_code, n, room_words, cur_slot, prev_idx);
             }
         } else if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE)) {
@@ -5353,6 +5367,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 uint32_t        b;
                 const uint32_t *src_words = pacer_swap_fg_words_ptr(p, cur_slot, rot);
                 if (!src_words) {
+                    if (is_lsfg) {
+                        __atomic_fetch_add(&p->stat_lsfg_hook_source_missing, 1u, __ATOMIC_RELAXED);
+                    }
                     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
                     return 0;
                 }
@@ -5402,6 +5419,8 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&p->stat_flip_fg_injected, 1u, __ATOMIC_RELAXED);
                 staged = 3;
+            } else if (is_lsfg) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_stage_oversize, 1u, __ATOMIC_RELAXED);
             }
         }
     }
@@ -5584,6 +5603,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         !p->ops.vo_submit_flip ||
         p->cfg.gpu_label_va == 0u ||
         dcb == NULL) {
+        if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+            (uint32_t)OPTI_FG_LSFG) {
+            __atomic_fetch_add(&p->stat_lsfg_hook_early_passthrough, 1u, __ATOMIC_RELAXED);
+        }
         /* Preserve the old disable behavior: discard any already-published
          * LSFG generation when FG has been turned off before this flip. */
         if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) && lsfg_gen == 0u) {
@@ -5801,6 +5824,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 }
 
                 if (!use_rt_append) {
+                    if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                        (uint32_t)OPTI_FG_LSFG) {
+                        __atomic_fetch_add(&p->stat_lsfg_hook_small_dcb, 1u, __ATOMIC_RELAXED);
+                    }
                     pacer_note_fg_reject_rt(p, rcode, min_w, room_u32, cur_slot, prev_idx);
                     __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
                     p->consec_no_gen_flips = 0u;
@@ -5900,6 +5927,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     /* Safety valve: if worker falls >= 6 frames behind (out of 16-slot ring), auto-pause & drain
      * FIFO before passthrough (3..5 frame bursts degrade gracefully inside worker without pause!). */
     if (pub > done && (pub - done) >= 6u) {
+        if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+            (uint32_t)OPTI_FG_LSFG) {
+            __atomic_fetch_add(&p->stat_lsfg_hook_early_passthrough, 1u, __ATOMIC_RELAXED);
+        }
         if (!__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
             const uint64_t ts = pacer_now_ns(p);
             __atomic_store_n(&p->lag_paused_since_ns, ts > 0u ? ts : 1u, __ATOMIC_RELEASE);
@@ -5924,6 +5955,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+            (uint32_t)OPTI_FG_LSFG) {
+            __atomic_fetch_add(&p->stat_lsfg_hook_early_passthrough, 1u, __ATOMIC_RELAXED);
+        }
         if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) && lsfg_gen == 0u) {
             lsfg_gen = pacer_lsfg_claim_ready(p);
         }
@@ -5945,6 +5980,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 break;
             }
             if (++sp >= 4096u) {
+                if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                    (uint32_t)OPTI_FG_LSFG) {
+                    __atomic_fetch_add(&p->stat_lsfg_hook_early_passthrough, 1u,
+                                       __ATOMIC_RELAXED);
+                }
                 pacer_drain_before_passthrough(p);
                 pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
                 __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
@@ -5974,6 +6014,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             flush = p->ops.agc_release_mem(dcb, 45u, 12, 1u, 0, NULL, 0u, 0u, 0u, 1u, 0, 0);
         }
         if (!flush) {
+            if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                (uint32_t)OPTI_FG_LSFG) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_early_passthrough, 1u,
+                                   __ATOMIC_RELAXED);
+            }
             if (prod_locked) {
                 __atomic_store_n(&p->ring_prod_lock, 0u, __ATOMIC_RELEASE);
             }
@@ -6013,6 +6058,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                              &hold_fg_rdr);
                 }
             } else {
+                if (swap_mode &&
+                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                        (uint32_t)OPTI_FG_LSFG &&
+                    (menu_bypass || was_bypassed)) {
+                    __atomic_fetch_add(&p->stat_lsfg_hook_menu_bypass, 1u, __ATOMIC_RELAXED);
+                }
                 pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
                 (void)__atomic_exchange_n(&p->cut_reset_pending, 0u, __ATOMIC_ACQ_REL);
             }
@@ -6039,6 +6090,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                          1u, (uint64_t)lbl, 0u, 0u, 0, 0);
         }
         if (!pkt) {
+            if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                (uint32_t)OPTI_FG_LSFG) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_early_passthrough, 1u,
+                                   __ATOMIC_RELAXED);
+            }
             if (inj_rc > 0) {
                 pacer_release_buf_in_use_seq(p, gbuf, next_seq);
                 pacer_release_buf_in_use_seq(p, gbuf2, next_seq);
