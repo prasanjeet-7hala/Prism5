@@ -47,7 +47,7 @@ extern "C" {
 #define OPTI_FLIP_SCANOUT_4BUF       4u
 #define OPTI_FLIP_SCANOUT_MIN        2u
 #define OPTI_FLIP_SWAP_FG_PARITIES   2u
-#define OPTI_FLIP_SWAP_FG_ROTATIONS  4u /* Up to 4 rotations (6-buf: 3 x2 pairs / 2 x3 triples; 4-buf x3: 4 rotations) */
+#define OPTI_FLIP_SWAP_FG_ROTATIONS  4u /* Up to 4 rotations (LSFG x2 uses 4 output buffers) */
 #define OPTI_FLIP_MAX_SWAP_BUFS      4u
 #define OPTI_FLIP_FG_MAX_WORDS       8192u /* Existing generated-block limit (unchanged) */
 #define OPTI_FLIP_LSFG_MAX_WORDS     32768u /* LSFG 4 dedicated limit (22,072 words at 4K x3 in FGNG) */

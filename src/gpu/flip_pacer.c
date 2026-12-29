@@ -4753,15 +4753,19 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     const int32_t  cur_slot      = buf_idx - p->swap_start_index;
     const uint8_t  cut           = __atomic_exchange_n(&p->cut_reset_pending, 0u, __ATOMIC_ACQ_REL);
     const uint32_t nb_owned      = __atomic_load_n(&p->gen_buf_count, __ATOMIC_ACQUIRE);
-    /* LSFG4 has a deeper multi-dispatch graph than FSR FG. With three
-     * disjoint output rotations, allow one extra GPU frame in flight so a
+    /* LSFG4 has a deeper multi-dispatch graph than FSR FG. With four
+     * registered x2 output rotations, allow one extra GPU frame in flight so a
      * transient EOP delay does not reject the next LSFG block. The idle
      * rotation scan below still prevents writing into a buffer used by the
      * GPU or currently queued for scanout. Keep other generators at the
      * existing tighter limit. */
-    const uint64_t max_in_flight = (nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u)
-                                       ? (is_lsfg ? 3u : 2u)
-                                       : 1u;
+    const uint64_t max_in_flight =
+        (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF &&
+         p->swap_fg_rot_count >= OPTI_FLIP_SWAP_FG_ROTATIONS)
+            ? 2u
+            : ((nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u)
+                   ? (is_lsfg ? 3u : 2u)
+                   : 1u);
     OptiAgcCbHead *cb            = (OptiAgcCbHead *)dcb;
     const int      can_inline    = (p->ops.agc_cb_nop != NULL && cb != NULL &&
                                     !__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE))

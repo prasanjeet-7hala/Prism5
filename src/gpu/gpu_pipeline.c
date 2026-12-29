@@ -1995,13 +1995,16 @@ prepare_swap_fg:
                     uint32_t       cur;
                     uint32_t       rot;
                     uint32_t       built_ok  = 0u;
-                    const uint32_t rot_count = want_x3
-                                                   ? ((sc_count >= OPTI_FLIP_SCANOUT_COUNT)
-                                                          ? 2u
-                                                          : OPTI_FLIP_SWAP_FG_ROTATIONS)
-                                                   : ((sc_count >= OPTI_FLIP_SCANOUT_COUNT)
-                                                          ? 3u
-                                                          : OPTI_FLIP_SWAP_FG_PARITIES);
+                    const uint32_t rot_count = (is_lsfg && !want_x3 &&
+                                                sc_count >= OPTI_FLIP_SCANOUT_4BUF)
+                                                   ? OPTI_FLIP_SWAP_FG_ROTATIONS
+                                                   : (want_x3
+                                                          ? ((sc_count >= OPTI_FLIP_SCANOUT_COUNT)
+                                                                 ? 2u
+                                                                 : OPTI_FLIP_SWAP_FG_ROTATIONS)
+                                                          : ((sc_count >= OPTI_FLIP_SCANOUT_COUNT)
+                                                                 ? 3u
+                                                                 : OPTI_FLIP_SWAP_FG_PARITIES));
                     const uint32_t expect_n  = swap_buf_count * rot_count;
                     const uint64_t mk_va     = (sync_fence_va(pipe) != 0u) ? (sync_fence_va(pipe) + 0x48u) : 0u;
                     _Static_assert(sizeof(pipe->fg_tmp_words) / sizeof(pipe->fg_tmp_words[0]) >= OPTI_FLIP_FG_MAX_WORDS,
@@ -2033,7 +2036,12 @@ prepare_swap_fg:
                                 uint32_t             n;
                                 uint32_t             adds_out = want_x3 ? 2u : 1u;
 
-                                if (want_x3 && sc_count >= OPTI_FLIP_SCANOUT_COUNT) {
+                                if (is_lsfg && !want_x3 &&
+                                    sc_count >= OPTI_FLIP_SCANOUT_4BUF) {
+                                    /* LSFG x2 has no owned real-copy output. Use every
+                                     * registered buffer as a generated-frame rotation. */
+                                    out_idx0 = rot;
+                                } else if (want_x3 && sc_count >= OPTI_FLIP_SCANOUT_COUNT) {
                                     /* 6-buffer 2 completely disjoint x3 triples: rot0:[0,1,2], rot1:[3,4,5] */
                                     const uint32_t base = rot * 3u;
                                     out_idx0 = base;
