@@ -9,10 +9,10 @@ skip described below, because the reset and padded-cell optimizations are
 unconditional.
 
 For 4K output, Prism automatically enables the 1800p reconstruction path when
-FSR 4 and LSFG 4 are both active, provided color grading and split compare are
-off. This lowers the FSR 4 model workload before LSFG's generated-frame pass.
-The final fused reconstruction replaces the normal RCAS sharpening pass in
-this combination; the 4K swapchain output is retained.
+FSR 4 and LSFG 4 are both active and color grading is off. This lowers the FSR 4
+model workload before LSFG's generated-frame pass. The fused reconstruction
+replaces normal RCAS sharpening and bypasses split compare in this combination;
+the 4K swapchain output is retained.
 
 ## Changes in the optimization cycle
 

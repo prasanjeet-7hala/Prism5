@@ -1489,11 +1489,11 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
      * When FSR4 also targets 4K, run its model on the existing 1800p grid and
      * use the backend's fused 1800p->2160p final pass. This cuts FSR4 model
      * work while preserving the 4K swapchain. The fused pass replaces normal
-     * RCAS for this combination; grading and split compare remain ineligible. */
+     * RCAS and split compare for this combination; grading remains ineligible. */
     if (cfg.upscaler == OPTI_UPSCALER_FSR4_FULL && cfg.fg_mode == OPTI_FG_LSFG &&
         ip.output_width == 3840u && ip.output_height == 2160u &&
         ip.render_width <= 3200u && ip.render_height <= 1800u &&
-        !cfg.color_grade_enabled && !cfg.split_compare_pct) {
+        !cfg.color_grade_enabled) {
         ip.reconstruct_1800 = 1u;
     }
     ip.console_model     = dmem ? dmem->console_model : pipe->console_model;
