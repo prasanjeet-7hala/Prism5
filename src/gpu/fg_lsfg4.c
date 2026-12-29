@@ -877,7 +877,10 @@ uint32_t opti_lsfg4_emit_variant(OptiLsfg4 *s,
     w.end = dst_words + max_words;
     w.overflow = 0;
     for (i = 0u; i < n; ++i) {
-        if (ng_graph_emit(&s->graph, (uint64_t)(uintptr_t)s->fixed_cpu, i, &w, 1) != 0 ||
+        /* The pack's NG_GRAPH_BARRIER flags identify every pass that needs a
+         * visibility flush. Keep those barriers and each list's final flush,
+         * but do not force an extra cache flush after every shader dispatch. */
+        if (ng_graph_emit(&s->graph, (uint64_t)(uintptr_t)s->fixed_cpu, i, &w, 0) != 0 ||
             w.overflow || w.at > w.end) {
             s->graph.state  = s->step_state_after;
             s->graph.frames = s->step_frames_after;
