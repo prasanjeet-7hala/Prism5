@@ -5261,7 +5261,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     assert(pacer.rt_append_state == 2u && pacer.rt_append_need_bufs == 1u &&
            pacer.rt_append_active == 0u && g_rtapp_sub.calls == 1u);
 
-    /* 2. Worker allocates 2x64 KiB WB_ONION staging slots off the render thread */
+    /* 2. Worker allocates the WB_ONION staging ring off the render thread */
     assert(opti_flip_pacer_step_worker(&pacer) == 0);
     assert(pacer.vo_submit_ready == 1u && pacer.rt_append_need_bufs == 0u);
 

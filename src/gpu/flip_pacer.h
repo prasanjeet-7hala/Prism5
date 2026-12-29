@@ -52,7 +52,7 @@ extern "C" {
 #define OPTI_FLIP_FG_MAX_WORDS       8192u /* Existing generated-block limit (unchanged) */
 #define OPTI_FLIP_LSFG_MAX_WORDS     32768u /* LSFG 4 dedicated limit (22,072 words at 4K x3 in FGNG) */
 #define OPTI_FLIP_FG_MAX_BARRIERS    32u
-#define OPTI_FLIP_VO_SUBMIT_SLOTS    2u /* Lazy DM staging ring for non-AGC sceVideoOutSubmitFlip FG */
+#define OPTI_FLIP_VO_SUBMIT_SLOTS    4u /* Covers queued x2 LSFG blocks while GPU labels retire */
 #define OPTI_FLIP_VO_SUBMIT_BYTES    (64u * 1024u) /* 64 KiB per slot (covers 4096 dwords + EOP label) */
 #define OPTI_FLIP_FPS_WINDOW         64u
 #define OPTI_FLIP_REG_SET_SEPARATE   3
@@ -480,7 +480,7 @@ typedef struct OptiFlipPacer {
     uint8_t             refresh_invalid_retries;  /* Bounded retries when median vblank falls outside valid buckets */
     volatile uint8_t    rt_append_active;         /* 1 = SubmitDcb hook checks render-thread FG IB1 append */
     volatile uint8_t    rt_append_state;          /* 0=untried, 1=probing, 2=verified, 3=failed, 4=probe exhausted, 5=await usable head */
-    volatile uint8_t    rt_append_need_bufs;      /* 1 = worker lazily allocates 2x64 KiB WB_ONION staging slots */
+    volatile uint8_t    rt_append_need_bufs;      /* 1 = worker lazily allocates WB_ONION staging slots */
     uint8_t             rt_append_probes;         /* Bounded passthrough probe frames (max 4) */
     uint8_t             pbz_last_probe_late; /* Base fourth or Pro first probe used the native cursor. */
     uint8_t             pbz_reset_retry; /* One replacement for an invalidated final menu sample. */
@@ -570,6 +570,7 @@ typedef struct OptiFlipPacer {
     volatile uint64_t   stat_lsfg_hook_preflight;
     volatile uint64_t   stat_lsfg_hook_adds_zero;
     volatile uint64_t   stat_lsfg_hook_wait_fail;
+    volatile uint64_t   stat_lsfg_hook_stage_full;
     /* 3D upscaler heartbeat for Pause/Options/Map menu FG auto-bypass (lock-free) */
     volatile uint64_t   scene_3d_seq;       /* Incremented on every 3D upscaler hook frame */
     volatile uint64_t   last_flip_3d_seq;   /* Render-thread snapshot of scene_3d_seq at last flip */
