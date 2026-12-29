@@ -4221,11 +4221,13 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
     claims = 0u;
     readers = 0u;
     reconfig = 0u;
-    /* A claim protects only the hook's bounded CPU copy into its own DCB or
-     * staging slot. Let that short copy finish instead of dropping this whole
-     * frame's LSFG build. Never wait on an unconsumed publication, reconfig,
-     * or GPU/scanout work. */
-    for (spin = 0u; spin < 4096u; ++spin) {
+    /* A claim protects the hook while it validates the target and copies the
+     * block into its DCB or staging slot. The old 4096-pause bound expired
+     * while that copy was still active on busy titles, forcing this build to
+     * wait for the next worker tick. Give the short CPU-only handoff a wider
+     * bounded window; never wait on an unconsumed publication, reconfiguration,
+     * or GPU/scanout completion. */
+    for (spin = 0u; spin < 65536u; ++spin) {
         ready_gen = __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST);
         claims    = __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST);
         readers   = __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST);
