@@ -10055,9 +10055,9 @@ static void lsfg4_handoff_race_case(int vo_mode) {
     assert(__atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED) == 1u);
     assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == 0u);
 
-    /* Flip 2: old generation is ready. The hook claims gen1 and advances the
-     * token; the tick during the hook must defer (no clear, no rebuild).
-     * Hook still injects/claims gen1 (warmup adds=0) and retires exactly it. */
+    /* Flip 2: old generation is ready. The nested tick advances the token
+     * before the hook reaches the matrix read. The published ready generation
+     * itself must prevent a rebuild; the hook claims gen1 later and retires it. */
     wc1 = pacer.swap_fg_word_count[0][0];
     assert(wc1 == g_lsfg_race_wc_after);
     inj_before = __atomic_load_n(&pacer.stat_flip_fg_injected, __ATOMIC_RELAXED);
@@ -10072,7 +10072,7 @@ static void lsfg4_handoff_race_case(int vo_mode) {
     assert(g_lsfg_race_wc_before == wc1 && g_lsfg_race_wc_after == wc1);
     assert(g_lsfg_race_steps_before == 1u && g_lsfg_race_steps_after == 1u);
     assert(g_lsfg_race_restarts_after == 0u);
-    assert(g_lsfg_race_claims_before == 1u && g_lsfg_race_claims_after == 1u);
+    assert(g_lsfg_race_claims_before == 0u && g_lsfg_race_claims_after == 0u);
     assert(g_lsfg_race_ready_gen_before == 0u && g_lsfg_race_ready_gen_after == 0u);
     assert(g_lsfg_race_consumed_after == 0u);
     if (vo_mode) {
