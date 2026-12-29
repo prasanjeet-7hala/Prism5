@@ -885,6 +885,13 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_update_started, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_success, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_fail, __ATOMIC_RELAXED));
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                           "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu",
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_ready, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_candidate, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_preflight, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_adds_zero, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_wait_fail, __ATOMIC_RELAXED));
         }
     }
 }
@@ -4857,6 +4864,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     int32_t        cand_rb       = -1;
     int            need_wait     = 0;
     int            injected      = 0;
+    int            selected      = 0;
     uint64_t       vo_flips_s;
     int64_t        pend_s;
     int32_t        cur_disp_s;
@@ -4878,6 +4886,9 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
      * from Present Worker via sceAgcDriverSubmitDcb! */
     if (cut || in_flight > max_in_flight || prev_idx < 0 || prev_idx == buf_idx ||
         cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count || !can_inline) {
+        if (is_lsfg) {
+            __atomic_fetch_add(&p->stat_lsfg_hook_preflight, 1u, __ATOMIC_RELAXED);
+        }
         if (!cut && prev_idx >= 0 && prev_idx != buf_idx &&
             __atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE)) {
             const uint32_t rcode =
@@ -4903,6 +4914,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
         }
     }
     if (is_lsfg && lsfg_gen == 0u) {
+        __atomic_fetch_add(&p->stat_lsfg_hook_no_ready, 1u, __ATOMIC_RELAXED);
         return 0;
     }
 
@@ -4969,6 +4981,9 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
             }
         }
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
+            if (is_lsfg) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_wait_fail, 1u, __ATOMIC_RELAXED);
+            }
             return 0; /* Target scanout buffer still live on HDMI: skip FG safely for 1 frame */
         }
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
@@ -4980,6 +4995,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                 *lsfg_gen_io = lsfg_gen;
             }
             if (lsfg_gen == 0u) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_no_ready, 1u, __ATOMIC_RELAXED);
                 return 0;
             }
         }
@@ -5011,6 +5027,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
             }
         }
         if (chosen >= 0) {
+            selected = 1;
             const uint32_t rot = (uint32_t)chosen;
             const uint32_t n   = p->swap_fg_word_count[cur_slot][rot];
             uint32_t       room_words = 0u;
@@ -5052,6 +5069,10 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                                 *gen_buf1_out  = (adds >= 2u) ? p->swap_fg_gen_buf1[cur_slot][rot] : -1;
                                 *real_buf_out  = p->swap_fg_real_buf[cur_slot][rot];
                                 *gen_count_out = adds;
+                                if (is_lsfg && adds == 0u) {
+                                    __atomic_fetch_add(&p->stat_lsfg_hook_adds_zero, 1u,
+                                                       __ATOMIC_RELAXED);
+                                }
                             }
                             pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out, *real_buf_out);
                             __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
@@ -5078,6 +5099,9 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
         } else if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE)) {
             pacer_note_fg_reject_rt(p, 5u, 0u, 0u, cur_slot, prev_idx);
         }
+    }
+    if (is_lsfg && !selected) {
+        __atomic_fetch_add(&p->stat_lsfg_hook_no_candidate, 1u, __ATOMIC_RELAXED);
     }
     if (injected == 1 && hold_reader_out) {
         /* Keep swap_fg_readers held across closing agc_release_mem + last_fg_gpu_label store
@@ -5126,6 +5150,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     int32_t        cand_rb       = -1;
     int            need_wait     = 0;
     int            staged        = 0;
+    int            selected      = 0;
     uint64_t       vo_flips_s;
     int64_t        pend_s;
     int32_t        cur_disp_s;
@@ -5143,6 +5168,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         flush_pkt == NULL || p->cfg.gpu_label_va == 0u ||
         __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u ||
         !__atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE)) {
+        if (is_lsfg) {
+            __atomic_fetch_add(&p->stat_lsfg_hook_preflight, 1u, __ATOMIC_RELAXED);
+        }
         return 0;
     }
 
@@ -5175,6 +5203,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         }
     }
     if (is_lsfg && lsfg_gen == 0u) {
+        __atomic_fetch_add(&p->stat_lsfg_hook_no_ready, 1u, __ATOMIC_RELAXED);
         return 0;
     }
 
@@ -5235,6 +5264,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
             }
         }
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
+            if (is_lsfg) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_wait_fail, 1u, __ATOMIC_RELAXED);
+            }
             return 0;
         }
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
@@ -5246,6 +5278,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 *lsfg_gen_io = lsfg_gen;
             }
             if (lsfg_gen == 0u) {
+                __atomic_fetch_add(&p->stat_lsfg_hook_no_ready, 1u, __ATOMIC_RELAXED);
                 return 0;
             }
         }
@@ -5285,6 +5318,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
             }
         }
         if (chosen >= 0) {
+            selected = 1;
             const uint32_t rot = (uint32_t)chosen;
             const uint32_t n   = p->swap_fg_word_count[cur_slot][rot];
             const uint64_t stage_cap = (p->vo_submit_bytes > 0u)
@@ -5337,6 +5371,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                     *gen_buf1_out  = (adds >= 2u) ? p->swap_fg_gen_buf1[cur_slot][rot] : -1;
                     *real_buf_out  = p->swap_fg_real_buf[cur_slot][rot];
                     *gen_count_out = adds;
+                    if (is_lsfg && adds == 0u) {
+                        __atomic_fetch_add(&p->stat_lsfg_hook_adds_zero, 1u, __ATOMIC_RELAXED);
+                    }
                 }
                 pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out, *real_buf_out);
                 __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
@@ -5346,6 +5383,9 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
         }
     }
     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
+    if (is_lsfg && !selected) {
+        __atomic_fetch_add(&p->stat_lsfg_hook_no_candidate, 1u, __ATOMIC_RELAXED);
+    }
     return staged;
 }
 
