@@ -5434,7 +5434,6 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             __atomic_store_n(&p->agc_output, (uint32_t)handle + 1u, __ATOMIC_RELEASE);
         }
     }
-    lsfg_gen = pacer_lsfg_claim_ready(p);
     __atomic_fetch_add(&p->real_flip_seq, 1u, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&p->stat_hooks_seen, 1u, __ATOMIC_RELAXED);
     pacer_record_hook_fps(p, pacer_now_ns(p));
@@ -5877,6 +5876,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const uint64_t gpu_done      = __atomic_load_n(&p->gpu_done_seq, __ATOMIC_ACQUIRE);
             const uint64_t gpu_in_flight = (pub >= gpu_done) ? (pub - gpu_done) : 0u;
             if (next_seq > 1u && !menu_bypass && !was_bypassed) {
+                /* Keep the published block claimed only during matrix access;
+                 * pacing and DCB preparation above do not touch its storage. */
+                lsfg_gen = pacer_lsfg_claim_ready(p);
                 if (use_rt_append) {
                     inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words,
                                                             gpu_in_flight, cur_done, next_seq, lbl,
@@ -6018,7 +6020,6 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
         }
     }
 
-    lsfg_gen = pacer_lsfg_claim_ready(p);
     __atomic_fetch_add(&p->real_flip_seq, 1u, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&p->stat_hooks_seen, 1u, __ATOMIC_RELAXED);
     pacer_record_hook_fps(p, pacer_now_ns(p));
@@ -6152,6 +6153,8 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
 
                 /* Pass 1: fast-path claim of any idle rotation; if all valid rotations are
                  * briefly busy on HDMI/ring, select oldest rotation to wait on OUTSIDE swap_fg_readers! */
+                /* Claim only after the potentially slow VideoOut status calls above. */
+                lsfg_gen = pacer_lsfg_claim_ready(p);
                 __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
                 if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_SEQ_CST)) {
                     const uint32_t rot_n     = pacer_rot_count(p);
