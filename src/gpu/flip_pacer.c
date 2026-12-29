@@ -5511,7 +5511,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
              * matrix-read path. Retire its already-published block here so
              * the next token can build; ordinary titles claim at matrix read. */
             if ((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && lsfg_gen == 0u) {
-                lsfg_gen = pacer_lsfg_claim_ready(p);
+                if (lsfg_gen == 0u) {
+                    lsfg_gen = pacer_lsfg_claim_ready(p);
+                }
             }
             if ((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && p->ops.agc_release_mem && !cb_chk->up &&
                 pacer_pbz_empty_fg_eligible(p) &&
@@ -5892,7 +5894,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             if (next_seq > 1u && !menu_bypass && !was_bypassed) {
                 /* Keep the published block claimed only during matrix access;
                  * pacing and DCB preparation above do not touch its storage. */
-                lsfg_gen = pacer_lsfg_claim_ready(p);
+                if (lsfg_gen == 0u) {
+                    lsfg_gen = pacer_lsfg_claim_ready(p);
+                }
                 if (use_rt_append) {
                     inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words,
                                                             gpu_in_flight, cur_done, next_seq, lbl,
