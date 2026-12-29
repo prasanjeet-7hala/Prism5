@@ -548,6 +548,13 @@ typedef struct OptiFlipPacer {
     volatile uint64_t   stat_flip_mode_clamps;
     volatile uint64_t   stat_busy_buf_waits;
     volatile uint64_t   stat_pace_sleeps;
+    volatile uint64_t   stat_fg_skip_catchup;
+    volatile uint64_t   stat_fg_skip_no_block;
+    volatile uint64_t   stat_fg_skip_label;
+    volatile uint64_t   stat_fg_skip_guard;
+    volatile uint64_t   stat_fg_skip_buf_busy;
+    volatile uint64_t   stat_fg_skip_submit;
+    volatile uint64_t   stat_fg_skip_pace_cancel;
     /* 3D upscaler heartbeat for Pause/Options/Map menu FG auto-bypass (lock-free) */
     volatile uint64_t   scene_3d_seq;       /* Incremented on every 3D upscaler hook frame */
     volatile uint64_t   last_flip_3d_seq;   /* Render-thread snapshot of scene_3d_seq at last flip */

@@ -858,6 +858,23 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
     __atomic_store_n(&p->stat_gen_mfps, gen_mfps, __ATOMIC_RELEASE);
     __atomic_store_n(&p->stat_real_mfps, real_mfps, __ATOMIC_RELEASE);
     __atomic_store_n(&p->stat_fps_last_ns, now_ns, __ATOMIC_RELEASE);
+    {
+        const uint64_t real_count = __atomic_load_n(&p->stat_real_presented, __ATOMIC_RELAXED);
+        if (real_count != 0u && (real_count % 120u) == 0u) {
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                           "fg_drop_diag: real=%llu gen=%llu injected=%llu catchup=%llu no_block=%llu label=%llu guard=%llu buf_busy=%llu submit=%llu pace_cancel=%llu",
+                           (unsigned long long)real_count,
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_presented, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_flip_fg_injected, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_catchup, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_no_block, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_label, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_guard, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_buf_busy, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_submit, __ATOMIC_RELAXED),
+                           (unsigned long long)__atomic_load_n(&p->stat_fg_skip_pace_cancel, __ATOMIC_RELAXED));
+        }
+    }
 }
 
 /* Render-thread-only lock-free real flip rate tracker (zero-alloc, zero-syscall):
@@ -3190,6 +3207,13 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                    pacer_gen_submit_allowed(p) &&
                    (slot.gen_count > 0u) &&
                    (slot.gen_buf_idx >= 0);
+        if (slot.gen_count == 0u || slot.gen_buf_idx < 0) {
+            __atomic_fetch_add(&p->stat_fg_skip_no_block, 1u, __ATOMIC_RELAXED);
+        } else if (label_timed_out) {
+            __atomic_fetch_add(&p->stat_fg_skip_label, 1u, __ATOMIC_RELAXED);
+        } else if (!pacer_gen_submit_allowed(p)) {
+            __atomic_fetch_add(&p->stat_fg_skip_guard, 1u, __ATOMIC_RELAXED);
+        }
 
         {
             int32_t        safe_flip_mode = slot.flip_mode;
@@ -3226,6 +3250,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 }
 
                 if (!pacer_gen_submit_allowed(p)) {
+                    __atomic_fetch_add(&p->stat_fg_skip_guard, 1u, __ATOMIC_RELAXED);
                     max_gen       = 0u;
                     gen_cancelled = 1;
                 } else {
@@ -3240,6 +3265,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                      * during transient 3..5 frame bursts (pub_now > slot.seq + 2), gracefully skip
                      * Gen flips for 1 frame to catch up immediately with ZERO lag_paused blackout! */
                     if (catchup_skip) {
+                        __atomic_fetch_add(&p->stat_fg_skip_catchup, 1u, __ATOMIC_RELAXED);
                         max_gen = 0u;
                         pacer_release_buf_in_use_seq(p, slot.gen_buf_idx, slot.seq);
                         pacer_release_buf_in_use_seq(p, slot.gen_buf_idx2, slot.seq);
@@ -3258,6 +3284,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                             bp_tries++;
                         }
                         if (!pacer_gen_submit_allowed(p)) {
+                            __atomic_fetch_add(&p->stat_fg_skip_guard, 1u, __ATOMIC_RELAXED);
                             max_gen       = 0u;
                             gen_cancelled = 1;
                         }
@@ -3307,6 +3334,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                             }
                             pacer_sleep_until_ns(p, tgt, 1, slot.seq);
                             if (!pacer_gen_submit_allowed(p)) {
+                                __atomic_fetch_add(&p->stat_fg_skip_pace_cancel, 1u, __ATOMIC_RELAXED);
                                 max_gen       = 0u;
                                 gen_cancelled = 1;
                             }
@@ -3317,6 +3345,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 for (g = 0u; g < max_gen; ++g) {
                     int32_t gbuf;
                     if (!pacer_gen_submit_allowed(p)) {
+                        __atomic_fetch_add(&p->stat_fg_skip_guard, 1u, __ATOMIC_RELAXED);
                         gen_cancelled = 1;
                         break;
                     }
@@ -3328,6 +3357,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     if (g > 0u && pace_120hz && t_anchor != 0u) {
                         pacer_sleep_until_ns(p, t_anchor + (uint64_t)g * step_ns, 1, slot.seq);
                         if (!pacer_gen_submit_allowed(p)) {
+                            __atomic_fetch_add(&p->stat_fg_skip_pace_cancel, 1u, __ATOMIC_RELAXED);
                             gen_cancelled = 1;
                             break;
                         }
@@ -3336,10 +3366,12 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                         int32_t grc;
                         int     cancelled = 0;
                         if (!pacer_wait_buf_idle(p, slot.handle, gbuf, 1)) {
+                            __atomic_fetch_add(&p->stat_fg_skip_buf_busy, 1u, __ATOMIC_RELAXED);
                             gen_cancelled = 1;
                             break;
                         }
                         if (!pacer_gen_submit_allowed(p)) {
+                            __atomic_fetch_add(&p->stat_fg_skip_guard, 1u, __ATOMIC_RELAXED);
                             gen_cancelled = 1;
                             break;
                         }
@@ -3360,6 +3392,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                                 pacer_pace_vblank_gap(p, t_gen);
                             }
                         } else {
+                            __atomic_fetch_add(&p->stat_fg_skip_submit, 1u, __ATOMIC_RELAXED);
                             pacer_release_buf_in_use_seq(p, gbuf, slot.seq);
                             if (cancelled) {
                                 gen_cancelled = 1;
