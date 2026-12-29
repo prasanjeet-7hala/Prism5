@@ -886,7 +886,7 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_success, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_build_fail, __ATOMIC_RELAXED));
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                            "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu sf=%llu src=%llu cap=%llu menu=%llu small=%llu inline=%llu early=%llu restart=%llu",
+                            "lsfg_drop nr=%llu nc=%llu pf=%llu z=%llu wf=%llu sf=%llu src=%llu cap=%llu menu=%llu small=%llu inline=%llu ifb=%llu early=%llu restart=%llu",
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_ready, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_no_candidate, __ATOMIC_RELAXED),
                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_preflight, __ATOMIC_RELAXED),
@@ -898,6 +898,7 @@ static void pacer_record_fps_sample(OptiFlipPacer *p, uint64_t now_ns, uint32_t 
                             (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_menu_bypass, __ATOMIC_RELAXED),
                             (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_small_dcb, __ATOMIC_RELAXED),
                             (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_inline_reject, __ATOMIC_RELAXED),
+                            (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_inline_recovered, __ATOMIC_RELAXED),
                             (unsigned long long)__atomic_load_n(&p->stat_lsfg_hook_early_passthrough, __ATOMIC_RELAXED),
                             (unsigned long long)__atomic_load_n(&p->stat_lsfg_restart_missed, __ATOMIC_RELAXED));
         }
@@ -4861,7 +4862,9 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                                            int32_t       *gen_buf1_out,
                                            int32_t       *real_buf_out,
                                            uint32_t      *gen_count_out,
-                                           int           *hold_reader_out) {
+                                           int           *hold_reader_out,
+                                           uint32_t      *fail_code_out,
+                                           uint32_t      *fail_room_out) {
     const int32_t  prev_idx      = __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE);
     const uint32_t generation = __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE);
     const int      is_lsfg =
@@ -4901,6 +4904,12 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     *gen_buf1_out  = -1;
     *real_buf_out  = -1;
     *gen_count_out = 0u;
+    if (fail_code_out) {
+        *fail_code_out = 0u;
+    }
+    if (fail_room_out) {
+        *fail_room_out = 0u;
+    }
     if (hold_reader_out) {
         *hold_reader_out = 0;
     }
@@ -5127,6 +5136,12 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
             if (!injected) {
                 if (is_lsfg) {
                     __atomic_fetch_add(&p->stat_lsfg_hook_inline_reject, 1u, __ATOMIC_RELAXED);
+                }
+                if (fail_code_out) {
+                    *fail_code_out = fail_code;
+                }
+                if (fail_room_out) {
+                    *fail_room_out = room_words;
                 }
                 pacer_note_fg_reject_rt(p, fail_code, n, room_words, cur_slot, prev_idx);
             }
@@ -5537,6 +5552,8 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     int32_t   rbuf      = -1;
     uint32_t  gen_count = 0u;
     int       inj_rc    = 0;
+    uint32_t  inline_fail_code = 0u;
+    uint32_t  inline_fail_room = 0u;
     uint32_t  mult;
     uint32_t  lbl;
     uint32_t *flush;
@@ -6055,7 +6072,23 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 } else {
                     inj_rc = pacer_try_inject_swap_fg_inline(p, dcb, handle, buf_idx, gpu_in_flight, cur_done,
                                                              next_seq, &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count,
-                                                             &hold_fg_rdr);
+                                                             &hold_fg_rdr, &inline_fail_code, &inline_fail_room);
+                    /* A varying LSFG block can be larger than the minimum size
+                     * used by the early DCB probe. If inline insertion finds the
+                     * exact block does not fit, recover this same claimed frame
+                     * through the already verified SubmitDcb staging path. */
+                    if (inj_rc == 0 && inline_fail_code == 1u &&
+                        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                            (uint32_t)OPTI_FG_LSFG &&
+                        __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) == 0u) {
+                        inj_rc = pacer_try_stage_swap_fg_append(
+                            p, flush, handle, buf_idx, inline_fail_room, gpu_in_flight, cur_done,
+                            next_seq, lbl, &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count);
+                        if (inj_rc == 3) {
+                            __atomic_fetch_add(&p->stat_lsfg_hook_inline_recovered, 1u,
+                                               __ATOMIC_RELAXED);
+                        }
+                    }
                 }
             } else {
                 if (swap_mode &&

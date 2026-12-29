@@ -576,6 +576,7 @@ typedef struct OptiFlipPacer {
     volatile uint64_t   stat_lsfg_hook_menu_bypass;
     volatile uint64_t   stat_lsfg_hook_small_dcb;
     volatile uint64_t   stat_lsfg_hook_inline_reject;
+    volatile uint64_t   stat_lsfg_hook_inline_recovered;
     volatile uint64_t   stat_lsfg_hook_early_passthrough;
     volatile uint64_t   stat_lsfg_restart_missed;
     /* 3D upscaler heartbeat for Pause/Options/Map menu FG auto-bypass (lock-free) */
