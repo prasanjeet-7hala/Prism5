@@ -4822,7 +4822,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                                            uint64_t       in_flight,
                                            uint64_t       cur_done,
                                            uint64_t       next_seq,
-                                           uint64_t       lsfg_gen,
+                                           uint64_t      *lsfg_gen_io,
                                            int32_t       *gen_buf0_out,
                                            int32_t       *gen_buf1_out,
                                            int32_t       *real_buf_out,
@@ -4860,6 +4860,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     uint64_t       vo_flips_s;
     int64_t        pend_s;
     int32_t        cur_disp_s;
+    uint64_t       lsfg_gen = lsfg_gen_io ? *lsfg_gen_io : 0u;
 
     *gen_buf0_out  = -1;
     *gen_buf1_out  = -1;
@@ -4870,12 +4871,6 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     }
 
     pacer_record_flip_order(p, buf_idx, prev_idx);
-
-    /* LSFG blocks are single-use per real flip: only the generation claimed at
-     * hook entry may be injected, never a newer block built mid-hook. */
-    if (is_lsfg && lsfg_gen == 0u) {
-        return 0;
-    }
 
     /* Gate on in_flight <= max_in_flight AND strict VideoOut per-buffer idle guard so GPU NEVER
      * overwrites any owned scanout buffer (gen OR real_copy!) still scanning out on HDMI.
@@ -4898,6 +4893,18 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
     pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
     cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
+
+    /* Claim immediately before the shared matrix is read, after the potentially
+     * slow VideoOut status calls above. */
+    if (is_lsfg && lsfg_gen == 0u) {
+        lsfg_gen = pacer_lsfg_claim_ready(p);
+        if (lsfg_gen_io) {
+            *lsfg_gen_io = lsfg_gen;
+        }
+    }
+    if (is_lsfg && lsfg_gen == 0u) {
+        return 0;
+    }
 
     /* Phase 1: check fast-path VideoOut idle (scanning all rot_n disjoint rotations so an
      * x2<->x3 switch or recovery immediately picks a 100% off-screen rotation with zero stall!).
@@ -4952,13 +4959,30 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
 
     if (need_wait) {
-        /* Release readers before any vblank wait so worker rebuild never stalls! */
+        /* Release both protections during the vblank wait. The chosen buffer
+         * is only a candidate; reacquire and revalidate the ready generation. */
+        if (is_lsfg && lsfg_gen != 0u) {
+            pacer_lsfg_retire_claim(p, lsfg_gen);
+            lsfg_gen = 0u;
+            if (lsfg_gen_io) {
+                *lsfg_gen_io = 0u;
+            }
+        }
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
             return 0; /* Target scanout buffer still live on HDMI: skip FG safely for 1 frame */
         }
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
         pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
         cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
+        if (is_lsfg) {
+            lsfg_gen = pacer_lsfg_claim_ready(p);
+            if (lsfg_gen_io) {
+                *lsfg_gen_io = lsfg_gen;
+            }
+            if (lsfg_gen == 0u) {
+                return 0;
+            }
+        }
     }
 
     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
@@ -5080,7 +5104,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                                           uint64_t       cur_done,
                                           uint64_t       next_seq,
                                           uint32_t       lbl,
-                                          uint64_t       lsfg_gen,
+                                          uint64_t      *lsfg_gen_io,
                                           int32_t       *gen_buf0_out,
                                           int32_t       *gen_buf1_out,
                                           int32_t       *real_buf_out,
@@ -5105,6 +5129,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     uint64_t       vo_flips_s;
     int64_t        pend_s;
     int32_t        cur_disp_s;
+    uint64_t       lsfg_gen = lsfg_gen_io ? *lsfg_gen_io : 0u;
 
     *gen_buf0_out  = -1;
     *gen_buf1_out  = -1;
@@ -5113,9 +5138,6 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
 
     pacer_record_flip_order(p, buf_idx, prev_idx);
 
-    if (is_lsfg && lsfg_gen == 0u) {
-        return 0;
-    }
     if (cut || in_flight > max_in_flight || prev_idx < 0 || prev_idx == buf_idx ||
         cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count ||
         flush_pkt == NULL || p->cfg.gpu_label_va == 0u ||
@@ -5145,6 +5167,16 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
     pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
     cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
+
+    if (is_lsfg && lsfg_gen == 0u) {
+        lsfg_gen = pacer_lsfg_claim_ready(p);
+        if (lsfg_gen_io) {
+            *lsfg_gen_io = lsfg_gen;
+        }
+    }
+    if (is_lsfg && lsfg_gen == 0u) {
+        return 0;
+    }
 
     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
     {
@@ -5195,12 +5227,28 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
     __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
 
     if (need_wait) {
+        if (is_lsfg && lsfg_gen != 0u) {
+            pacer_lsfg_retire_claim(p, lsfg_gen);
+            lsfg_gen = 0u;
+            if (lsfg_gen_io) {
+                *lsfg_gen_io = 0u;
+            }
+        }
         if (!pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb)) {
             return 0;
         }
         vo_flips_s = __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE);
         pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
         cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
+        if (is_lsfg) {
+            lsfg_gen = pacer_lsfg_claim_ready(p);
+            if (lsfg_gen_io) {
+                *lsfg_gen_io = lsfg_gen;
+            }
+            if (lsfg_gen == 0u) {
+                return 0;
+            }
+        }
     }
 
     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
@@ -5892,18 +5940,13 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const uint64_t gpu_done      = __atomic_load_n(&p->gpu_done_seq, __ATOMIC_ACQUIRE);
             const uint64_t gpu_in_flight = (pub >= gpu_done) ? (pub - gpu_done) : 0u;
             if (next_seq > 1u && !menu_bypass && !was_bypassed) {
-                /* Keep the published block claimed only during matrix access;
-                 * pacing and DCB preparation above do not touch its storage. */
-                if (lsfg_gen == 0u) {
-                    lsfg_gen = pacer_lsfg_claim_ready(p);
-                }
                 if (use_rt_append) {
                     inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words,
                                                             gpu_in_flight, cur_done, next_seq, lbl,
-                                                            lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count);
+                                                            &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count);
                 } else {
                     inj_rc = pacer_try_inject_swap_fg_inline(p, dcb, handle, buf_idx, gpu_in_flight, cur_done,
-                                                             next_seq, lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count,
+                                                             next_seq, &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count,
                                                              &hold_fg_rdr);
                 }
             } else {
@@ -6238,6 +6281,14 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
                 }
                 __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
 
+                if (need_wait) {
+                    /* The ready-block claim protects the matrix only. The wait can
+                     * span a vblank, so let the worker publish a newer block. */
+                    if (is_lsfg && lsfg_gen != 0u) {
+                        pacer_lsfg_retire_claim(p, lsfg_gen);
+                        lsfg_gen = 0u;
+                    }
+                }
                 if (need_wait &&
                     pacer_wait_target_bufs_idle(p, handle, cand_b0, cand_b1, cand_rb) &&
                     __atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) &&
@@ -6252,8 +6303,13 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
                     pend_s     = (vo_flips_s > 0u && handle >= 0) ? (int64_t)pacer_vo_pending(p, handle) : 0;
                     cur_disp_s = (vo_flips_s > 0u && handle >= 0) ? pacer_vo_current_buffer(p, handle) : -1;
 
+                    if (is_lsfg) {
+                        lsfg_gen = pacer_lsfg_claim_ready(p);
+                    }
+
                     __atomic_fetch_add(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
-                    if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_SEQ_CST) &&
+                    if ((!is_lsfg || lsfg_gen != 0u) &&
+                        __atomic_load_n(&p->swap_fg_ready, __ATOMIC_SEQ_CST) &&
                         __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) == 0u &&
                         __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) == sgen0 &&
                         cur_slot < (int32_t)p->swap_buf_count) {
