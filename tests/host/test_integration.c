@@ -9263,7 +9263,7 @@ static OPTI_TEST_NOINLINE void test_fw_profiles_sdk_confirmed_14xx(void) {
  * frames via the pacer. No private pack/data is used. */
 static uint32_t g_lsfg_e2e_allocs = 0u;
 static uint32_t g_lsfg_e2e_frees  = 0u;
-static uint8_t  g_lsfg_e2e_vo_stage[2][262144];
+static uint8_t  g_lsfg_e2e_vo_stage[OPTI_FLIP_VO_SUBMIT_SLOTS][262144];
 
 static int32_t lsfg_e2e_dmem_alloc(void *ctx, uint64_t bytes, uint64_t align,
                                    int64_t *phys_out, void **va_out) {
