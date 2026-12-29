@@ -6045,9 +6045,15 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
             const uint64_t gpu_done      = __atomic_load_n(&p->gpu_done_seq, __ATOMIC_ACQUIRE);
             const uint64_t in_flt        = (pub >= gpu_done) ? (pub - gpu_done) : 0u;
             const uint32_t nb_owned      = __atomic_load_n(&p->gen_buf_count, __ATOMIC_ACQUIRE);
-            const uint64_t max_in_flight = (nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u)
-                                               ? 2u
-                                               : 1u;
+            const int      is_lsfg       =
+                (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG);
+            const uint64_t max_in_flight =
+                (is_lsfg && nb_owned >= OPTI_FLIP_SCANOUT_4BUF &&
+                 p->swap_fg_rot_count >= OPTI_FLIP_SWAP_FG_ROTATIONS)
+                    ? 3u
+                    : ((nb_owned >= OPTI_FLIP_SCANOUT_COUNT && p->swap_fg_rot_count >= 3u)
+                           ? (is_lsfg ? 3u : 2u)
+                           : 1u);
 
             pacer_record_flip_order(p, buf_idx, prev_idx);
 
