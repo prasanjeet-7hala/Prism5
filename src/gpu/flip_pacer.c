@@ -4470,17 +4470,17 @@ void opti_flip_pacer_set_swap_fg_slot(OptiFlipPacer  *p,
     (void)opti_flip_pacer_set_swap_fg_slot_real(p, cur_idx, 1u, prev_idx, gen_buf0, gen_buf1, -1, words, word_count);
 }
 
-void opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
-                                           uint32_t             swap_gen,
-                                           uint32_t             fg_mode,
-                                           uint32_t             fg_mult,
-                                           uint32_t             fg_cfg_hash,
-                                           const OptiGfx10Desc *mv_desc,
-                                           const OptiGfx10Desc *depth_desc,
-                                           uint8_t              ready) {
+int opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
+                                          uint32_t             swap_gen,
+                                          uint32_t             fg_mode,
+                                          uint32_t             fg_mult,
+                                          uint32_t             fg_cfg_hash,
+                                          const OptiGfx10Desc *mv_desc,
+                                          const OptiGfx10Desc *depth_desc,
+                                          uint8_t              ready) {
     const uint8_t new_mult = (uint8_t)(fg_mult >= 3u ? 3u : 2u);
     if (!p) {
-        return;
+        return 0;
     }
     pacer_reg_lock(p);
     /* Never publish swap_fg blocks built against stale/unmapped scanout buffers after a concurrent
@@ -4492,7 +4492,12 @@ void opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
         __atomic_store_n(&p->lsfg_ready_gen, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
         pacer_reg_unlock(p);
-        return;
+        return 0;
+    }
+    if (ready && fg_mode == (uint32_t)OPTI_FG_LSFG &&
+        __atomic_load_n(&p->lsfg_building_gen, __ATOMIC_ACQUIRE) == 0u) {
+        pacer_reg_unlock(p);
+        return 0;
     }
     p->swap_fg_built_gen       = swap_gen;
     p->swap_fg_built_order_gen = p->swap_fg_building_order_gen;
@@ -4543,6 +4548,7 @@ void opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
         __atomic_store_n(&p->swap_fg_ready, ready ? 1u : 0u, __ATOMIC_SEQ_CST);
     }
     pacer_reg_unlock(p);
+    return 1;
 }
 
 void opti_flip_pacer_clear_swap_fg_blocks(OptiFlipPacer *p) {

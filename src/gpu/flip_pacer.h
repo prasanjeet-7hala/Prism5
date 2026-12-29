@@ -701,7 +701,7 @@ void     opti_flip_pacer_set_swap_fg_slot(OptiFlipPacer  *p,
                                           int32_t         gen_buf1,
                                           const uint32_t *words,
                                           uint32_t        word_count);
-void     opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
+int      opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
                                                uint32_t             swap_gen,
                                                uint32_t             fg_mode,
                                                uint32_t             fg_mult,

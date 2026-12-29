@@ -2163,7 +2163,7 @@ prepare_swap_fg:
                                 __atomic_load_n(&pipe->flip_pacer->stat_flip_fg_injected,
                                                 __ATOMIC_ACQUIRE);
                         }
-                        opti_flip_pacer_commit_swap_fg_update(
+                        const int fg_commit_ok = opti_flip_pacer_commit_swap_fg_update(
                             pipe->flip_pacer,
                             swap_gen,
                             pipe->fg_mode,
@@ -2173,7 +2173,7 @@ prepare_swap_fg:
                             dep_ptr,
                             is_lsfg ? (uint8_t)(built_ok > 0u ? 1u : 0u)
                                     : (uint8_t)(built_ok == expect_n ? 1u : 0u));
-                        if (is_lsfg && built_ok > 0u) {
+                        if (is_lsfg && built_ok > 0u && fg_commit_ok) {
                             __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_success, 1u, __ATOMIC_RELAXED);
                             pipe->lsfg_built_token    = lsfg_token;
                             pipe->lsfg_built_injected = lsfg_injected_before_publish;
@@ -2182,6 +2182,12 @@ prepare_swap_fg:
                             pipe->lsfg_last_cfg_hash  = fg_cfg_hash;
                             pipe->lsfg_last_hdr       = swap_hdr;
                             pipe->lsfg_last_cut_seq   = cut_seq;
+                        } else if (is_lsfg && built_ok > 0u) {
+                            /* The pacer rejected this stale/reconfiguring block.
+                             * Keep lsfg_built_token unchanged so the latest real
+                             * frame is rebuilt after the swapchain settles. */
+                            __atomic_fetch_add(&pipe->flip_pacer->stat_lsfg_build_fail, 1u,
+                                               __ATOMIC_RELAXED);
                         }
                     } else {
                         /* GPU has not retired prior swap_fg block/reader yet: defer cleanly. */
