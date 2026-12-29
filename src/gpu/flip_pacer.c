@@ -3200,11 +3200,11 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_LSFG &&
                 __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2 && hz >= 100u;
             /* LSFG x2 at 120 Hz has room for one generated flip per real flip.
-             * A two-frame pacer backlog is normal while its GPU/VideoOut queues
-             * overlap; dropping at that point turns steady 54 FPS input into
-             * roughly 27 generated FPS. Keep the same burst recovery, but allow
-             * a deeper queue before sacrificing an LSFG output. */
-            const uint64_t catchup_limit = lsfg_x2_120 ? 6u : 2u;
+             * Several queued frames can accumulate while GPU work and VideoOut
+             * overlap; the old six-frame cutoff still dropped generated flips
+             * during otherwise steady sessions. Let this path absorb a longer
+             * transient burst before sacrificing an x2 output. */
+            const uint64_t catchup_limit = lsfg_x2_120 ? 12u : 2u;
             const int      catchup_skip   = backlog > catchup_limit ||
                 (backlog == 2u && slot.low_latency);
             uint64_t       t_anchor       = 0u;
