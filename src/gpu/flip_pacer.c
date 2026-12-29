@@ -4222,12 +4222,11 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
     readers = 0u;
     reconfig = 0u;
     /* A claim protects the hook while it validates the target and copies the
-     * block into its DCB or staging slot. The old 4096-pause bound expired
-     * while that copy was still active on busy titles, forcing this build to
-     * wait for the next worker tick. Give the short CPU-only handoff a wider
-     * bounded window; never wait on an unconsumed publication, reconfiguration,
-     * or GPU/scanout completion. */
-    for (spin = 0u; spin < 65536u; ++spin) {
+     * block into its DCB or staging slot. Busy-title telemetry still shows
+     * frequent claim deferrals after the shorter bound. Match the established
+     * bounded reader wait used by begin_swap_fg_update; never wait on an
+     * unconsumed publication, reconfiguration, or GPU/scanout completion. */
+    for (spin = 0u; spin < 200000u; ++spin) {
         ready_gen = __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST);
         claims    = __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST);
         readers   = __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST);
