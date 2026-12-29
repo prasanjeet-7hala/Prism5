@@ -5473,6 +5473,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         !p->ops.vo_submit_flip ||
         p->cfg.gpu_label_va == 0u ||
         dcb == NULL) {
+        /* Preserve the old disable behavior: discard any already-published
+         * LSFG generation when FG has been turned off before this flip. */
+        if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) && lsfg_gen == 0u) {
+            lsfg_gen = pacer_lsfg_claim_ready(p);
+        }
         pacer_drain_before_passthrough(p);
         pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
         __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
@@ -5800,6 +5805,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) && lsfg_gen == 0u) {
+            lsfg_gen = pacer_lsfg_claim_ready(p);
+        }
         pacer_drain_before_passthrough(p);
         pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
         __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
@@ -6038,6 +6046,10 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
         __atomic_load_n(&p->gen_buf_count, __ATOMIC_ACQUIRE) == 0u ||
         (p->require_gen_ready && !swap_mode) ||
         !p->ops.vo_submit_flip) {
+        /* A pending LSFG block must not survive a transition to FG disabled. */
+        if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) && lsfg_gen == 0u) {
+            lsfg_gen = pacer_lsfg_claim_ready(p);
+        }
         pacer_drain_before_passthrough(p);
         pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
         __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
@@ -6073,6 +6085,9 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
         __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) && lsfg_gen == 0u) {
+            lsfg_gen = pacer_lsfg_claim_ready(p);
+        }
         pacer_drain_before_passthrough(p);
         pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
         __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
