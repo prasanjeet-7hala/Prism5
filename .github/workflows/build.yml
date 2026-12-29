@@ -5,7 +5,7 @@ name: Build and Test Prism5
 
 on:
   push:
-    branches: [main]
+    branches: [main, pacing-baseline]
   pull_request:
     branches: [main]
   workflow_dispatch:
