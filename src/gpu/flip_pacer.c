@@ -2791,9 +2791,14 @@ static uint64_t pacer_lsfg_claim_ready(OptiFlipPacer *p) {
         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) != (uint32_t)OPTI_FG_LSFG) {
         return 0u;
     }
+    /* Publish reader protection before consuming ready_gen. If the exchange
+     * happens first, begin_lsfg_update can observe ready_gen==0 and claims==0
+     * in the gap, then clear the shared matrix while this hook is about to
+     * copy it. A failed claim drops its temporary protection below. */
+    __atomic_fetch_add(&p->lsfg_claims, 1u, __ATOMIC_ACQ_REL);
     gen = __atomic_exchange_n(&p->lsfg_ready_gen, 0u, __ATOMIC_ACQ_REL);
-    if (gen != 0u) {
-        __atomic_fetch_add(&p->lsfg_claims, 1u, __ATOMIC_ACQ_REL);
+    if (gen == 0u) {
+        (void)__atomic_sub_fetch(&p->lsfg_claims, 1u, __ATOMIC_ACQ_REL);
     }
     return gen;
 }
