@@ -4192,7 +4192,6 @@ int opti_flip_pacer_begin_swap_fg_update(OptiFlipPacer *p) {
 int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
     uint32_t i;
     uint32_t rot;
-    uint32_t spin;
     uint64_t gen;
     uint64_t ready_gen;
     uint32_t claims;
@@ -4206,27 +4205,14 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
      * lsfg_claims until it has copied the block into its private staging ring,
      * and swap_fg_readers covers the copy itself. Waiting for the GPU-side VO
      * submission to retire here would serialize LSFG graph production behind
-     * scanout and leave later real flips with no generated block. The bounded
-     * loop below waits only for an in-progress CPU copy; it never waits on GPU
-     * completion. A legacy ready block may be replaced when switching to LSFG. */
-    ready_gen = 0u;
-    claims = 0u;
-    readers = 0u;
-    reconfig = 0u;
-    /* A claim protects only the hook's bounded CPU copy into its own DCB or
-     * staging slot. Let that short copy finish instead of dropping this whole
-     * frame's LSFG build. Never wait on an unconsumed publication, reconfig,
-     * or GPU/scanout work. */
-    for (spin = 0u; spin < 4096u; ++spin) {
-        ready_gen = __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST);
-        claims    = __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST);
-        readers   = __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST);
-        reconfig  = __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE);
-        if (ready_gen != 0u || reconfig != 0u || (claims == 0u && readers == 0u)) {
-            break;
-        }
-        pacer_cpu_pause();
-    }
+     * scanout and leave later real flips with no generated block. Defer
+     * without spinning or clearing so the hook can always read its block. A
+     * legacy (non-LSFG) ready block may be replaced when the active generator
+     * switches to LSFG. */
+    ready_gen = __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST);
+    claims    = __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST);
+    readers   = __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST);
+    reconfig  = __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE);
     if (ready_gen != 0u || claims != 0u || readers > 0u || reconfig != 0u) {
         if (ready_gen != 0u) {
             __atomic_fetch_add(&p->stat_lsfg_defer_ready_gen, 1u, __ATOMIC_RELAXED);
