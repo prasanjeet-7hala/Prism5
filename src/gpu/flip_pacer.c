@@ -4166,14 +4166,17 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
         return 0;
     }
     /* Never touch ready/slot state while a published or claimed LSFG
-     * generation is still waiting for its real flip (or a VO submit is
-     * draining). Defer without spinning or clearing so the hook can always
-     * read its block. A legacy (non-LSFG) ready block may be replaced when the
-     * active generator switches to LSFG. */
+     * generation is still waiting for its real flip. The VO submit path holds
+     * lsfg_claims until it has copied the block into its private staging ring,
+     * and swap_fg_readers covers the copy itself. Waiting for the GPU-side VO
+     * submission to retire here would serialize LSFG graph production behind
+     * scanout and leave later real flips with no generated block. Defer
+     * without spinning or clearing so the hook can always read its block. A
+     * legacy (non-LSFG) ready block may be replaced when the active generator
+     * switches to LSFG. */
     if (__atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_SEQ_CST) != 0u ||
         __atomic_load_n(&p->lsfg_claims, __ATOMIC_SEQ_CST) != 0u ||
         __atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST) > 0 ||
-        __atomic_load_n(&p->vo_submit_pending, __ATOMIC_SEQ_CST) != 0u ||
         __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u) {
         return 0;
     }
