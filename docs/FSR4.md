@@ -8,6 +8,12 @@ by these optimizations; existing config/API flags (`fsr_int8_optimized`,
 skip described below, because the reset and padded-cell optimizations are
 unconditional.
 
+For 4K output, Prism automatically enables the 1800p reconstruction path when
+FSR 4 and LSFG 4 are both active, provided color grading and split compare are
+off. This lowers the FSR 4 model workload before LSFG's generated-frame pass.
+The final fused reconstruction replaces the normal RCAS sharpening pass in
+this combination; the 4K swapchain output is retained.
+
 ## Changes in the optimization cycle
 
 1. **P0 PRE (`opti_fsr4i8_pre.comp`)**
@@ -108,6 +114,7 @@ unconditional.
   millisecond claim is made for the new build. Console measurements are needed
   for SH2 Base (`fc4b3c5` vs this branch) on both normal 4K output and
   `reconstruct_1800`, with exposure fixed/auto, RCAS off/on, and FG OFF/x2/x3.
+
 - Watch specifically for the paired FNB Stage 3 accumulator register pressure
   (VGPR occupancy) and confirm image equality against the reference build on
   Base PS5 before treating it as a win. The RCAS 1800p LDS cache and P0/POST

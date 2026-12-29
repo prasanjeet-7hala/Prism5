@@ -1485,6 +1485,17 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                                : (cfg.output_height > 0u
                                       ? cfg.output_height
                                       : ((have_swap && swap_h > 0u) ? swap_h : 2160u));
+    /* LSFG4 x2 already spends a second large compute pass generating frames.
+     * When FSR4 also targets 4K, run its model on the existing 1800p grid and
+     * use the backend's fused 1800p->2160p final pass. This cuts FSR4 model
+     * work while preserving the 4K swapchain. The fused pass replaces normal
+     * RCAS for this combination; grading and split compare remain ineligible. */
+    if (cfg.upscaler == OPTI_UPSCALER_FSR4_FULL && cfg.fg_mode == OPTI_FG_LSFG &&
+        ip.output_width == 3840u && ip.output_height == 2160u &&
+        ip.render_width <= 3200u && ip.render_height <= 1800u &&
+        !cfg.color_grade_enabled && !cfg.split_compare_pct) {
+        ip.reconstruct_1800 = 1u;
+    }
     ip.console_model     = dmem ? dmem->console_model : pipe->console_model;
     ip.vram_budget_bytes = (dmem && dmem->free_probe_ok) ? dmem->safe_budget_bytes : 0u;
     ip.hdr_enabled       = have_pub ? pub_in.hdr_enabled : 0u;
