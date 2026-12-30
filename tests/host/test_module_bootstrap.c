@@ -5367,8 +5367,15 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         cb.up = &dcb_buf[0];
         g_vrr_env.now_ns += UINT64_C(34000000);
         assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 4, 0) != 0u);
-        assert(pacer.rt_append_match_va == 0u && pacer.rt_append_state == 1u &&
-               pacer.rt_append_active == 1u && pacer.rt_append_probe_va == (uintptr_t)dcb_buf);
+        assert(pacer.rt_append_match_va == 0u && pacer.rt_append_pending_presents == 0u);
+        if (pacer.swap_fg_ready) {
+            assert(pacer.rt_append_state == 1u && pacer.rt_append_active == 1u &&
+                   pacer.rt_append_probe_va == (uintptr_t)dcb_buf);
+        } else {
+            /* A canceled append waits for ready FG output before starting a new probe. */
+            assert(pacer.rt_append_state == 0u && !pacer.rt_append_active &&
+                   !pacer.rt_append_probe_va);
+        }
         assert(pacer.rt_append_pending_presents == 0u);
         assert(pacer.last_fg_gpu_label != staged_label);
         goto cleanup_rt_append;
@@ -5395,18 +5402,24 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
 
     if (gta_delayed_probe) {
         static uint32_t queued_words[120];
-        OptiAgcCbHead queued = {queued_words, queued_words, queued_words + 120, queued_words + 120};
+        OptiAgcCbHead queued = {queued_words, queued_words + 120,
+                                queued_words, queued_words + 120};
         const uint64_t staged_match = pacer.rt_append_match_va;
         const uint32_t native_calls = g_mock_vo.orig_calls;
         /* A later SetFlip on another allocation must not cancel GTA's still
          * queued staged append. SubmitDcb for the original DCB arrives after it. */
         assert(staged_match == (uint64_t)(uintptr_t)&dcb_buf[0]);
         g_vrr_env.now_ns += UINT64_C(34000000);
-        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &queued, 9, 1, 1, 4, 0) != 0u);
+        {
+            const uint64_t delayed_ret =
+                opti_flip_pacer_on_agc_set_flip(&pacer, &queued, 9, 1, 1, 4, 0);
+            assert(delayed_ret == (uint64_t)(uintptr_t)&g_mock_vo.fake_pkt_word);
+        }
         assert(g_mock_vo.orig_calls == native_calls + 1u);
-        assert(pacer.rt_append_state == 2u && pacer.rt_append_active == 1u &&
-               pacer.rt_append_match_va == staged_match &&
-               pacer.rt_append_pending_presents == 1u);
+        assert(pacer.rt_append_state == 2u);
+        assert(pacer.rt_append_active == 1u);
+        assert(pacer.rt_append_match_va == staged_match);
+        assert(pacer.rt_append_pending_presents == 1u);
     }
 
     /* Same-thread SubmitDcb appends the recorded FG block plus its closing 17w EOP+PFP barrier! */

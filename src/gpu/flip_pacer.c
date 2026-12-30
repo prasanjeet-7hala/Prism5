@@ -1633,12 +1633,12 @@ static int pacer_rt_append_match_recycled(const OptiAgcCbHead *cb, uint64_t matc
     const uintptr_t up   = cb ? (uintptr_t)cb->up : 0u;
     const uintptr_t top  = cb ? (uintptr_t)cb->top : 0u;
     const uintptr_t mark = (uintptr_t)match_va;
-    if (!base || !up || !top || !match_va ||
-        ((base | up | top | mark) & 3u) != 0u ||
-        base > up || up > top || top - base > (1u << 22)) {
+    if (!base || !top || !match_va ||
+        ((base | top | mark) & 3u) != 0u || base > top || top - base > (1u << 22) ||
+        (up && (((uintptr_t)up & 3u) != 0u || up < base || up > top))) {
         return 0;
     }
-    return base <= mark && mark < top && up <= mark;
+    return base <= mark && mark < top && (!up || up <= mark);
 }
 
 static void pacer_reset_rt_append(OptiFlipPacer *p) {
@@ -5653,6 +5653,46 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
     }
 
+    /* A GTA LSFG append is staged by SubmitDcb, which may arrive after another
+     * SetFlip. Keep that later present native while the staged marker is still
+     * unclaimed, even when swap_fg_ready has already dropped and the normal
+     * small-DCB classifier would be skipped. Otherwise this later frame can
+     * enter inline FG while its predecessor's append is still queued. */
+    if (p->cfg.gta_vi_base && swap_mode &&
+        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2 &&
+        __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 2u) {
+        const OptiAgcCbHead *cb_pending = (const OptiAgcCbHead *)dcb;
+        const uint64_t match = __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE);
+        if (match != 0u) {
+            const int recycled = pacer_rt_append_match_recycled(cb_pending, match);
+            const uint8_t age = recycled
+                ? 0u
+                : __atomic_add_fetch(&p->rt_append_pending_presents, 1u, __ATOMIC_RELAXED);
+            if ((recycled || age >= OPTI_PACER_RT_APPEND_PENDING_MAX) &&
+                pacer_cancel_unclaimed_rt_append(p)) {
+                __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELAXED);
+                __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
+            }
+            if (__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 2u) {
+                const int32_t prev_idx =
+                    __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
+                p->consec_no_gen_flips = 0u;
+                pacer_drain_before_passthrough(p);
+                pacer_record_flip_order(p, buf_idx, prev_idx);
+                __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
+                pacer_lsfg_retire_claim(p, lsfg_gen);
+                return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
+            }
+        }
+    }
+
     /* Small-DCB handling (e.g. Cyberpunk 2077 room=120 vs n=2361 dwords):
      * 1. Run a bounded 1..4 frame read-only passthrough probe to confirm the present DCB
      *    passes through our render-thread SubmitDcb/SubmitMultiDcbs hook (ZERO hijack/slowdown!).
@@ -5766,29 +5806,6 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELAXED);
                         __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
                         st_app = 0u;
-                    }
-                }
-                /* GTA can defer SubmitDcb beyond the next SetFlip. Keep a
-                 * staged append alive across a different allocation, but
-                 * retire it if this same allocation has reset before its
-                 * marker. */
-                if (gta_lsfg_x2 && st_app == 2u) {
-                    const uint64_t match = __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE);
-                    if (match != 0u) {
-                        const int recycled = pacer_rt_append_match_recycled(cb_chk, match);
-                        const uint8_t age = recycled
-                            ? 0u
-                            : __atomic_add_fetch(&p->rt_append_pending_presents, 1u,
-                                                 __ATOMIC_RELAXED);
-                        if ((recycled || age >= OPTI_PACER_RT_APPEND_PENDING_MAX) &&
-                            pacer_cancel_unclaimed_rt_append(p)) {
-                            __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
-                            __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
-                            __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
-                            __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELAXED);
-                            __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
-                            st_app = 0u;
-                        }
                     }
                 }
                 /* A later present can reuse the same allocation with its cursor
