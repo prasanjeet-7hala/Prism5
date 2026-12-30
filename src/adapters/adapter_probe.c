@@ -10537,14 +10537,20 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
                 const uint32_t diag_i = __atomic_fetch_add(&g_probe_fg_append_diag_count, 1u,
                                                             __ATOMIC_RELAXED);
                 if (diag_i < 8u) {
-                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "autodetect",
-                                   "fg_append_probe: n=%u ext=%u rc=%d lay=%u len_bytes=%u va=0x%llx wc=%u out=0x%llx/%u append=%u a0=0x%llx a1=0x%llx a2=0x%llx",
-                                   (unsigned)(diag_i + 1u), (unsigned)extract_ok, match_rc,
-                                   (unsigned)app_lay, (unsigned)app_is_b,
-                                   (unsigned long long)dcb_va, (unsigned)dcb_wc,
-                                   (unsigned long long)app_va, (unsigned)app_wc, (unsigned)do_append,
-                                   (unsigned long long)a0, (unsigned long long)a1,
-                                   (unsigned long long)a2);
+                    OptiSharedState *shm = (OptiSharedState *)__atomic_load_n(
+                        &g_probe_state.shared_state, __ATOMIC_ACQUIRE);
+                    if (shm && opti_ipc_is_valid(shm)) {
+                        char line[OPTI_LOG_LINE_LEN];
+                        snprintf(line, sizeof(line),
+                                 "[INF][autodetect] fg_append_probe: n=%u ext=%u rc=%d lay=%u len_bytes=%u va=0x%llx wc=%u out=0x%llx/%u append=%u a0=0x%llx a1=0x%llx a2=0x%llx",
+                                 (unsigned)(diag_i + 1u), (unsigned)extract_ok, match_rc,
+                                 (unsigned)app_lay, (unsigned)app_is_b,
+                                 (unsigned long long)dcb_va, (unsigned)dcb_wc,
+                                 (unsigned long long)app_va, (unsigned)app_wc, (unsigned)do_append,
+                                 (unsigned long long)a0, (unsigned long long)a1,
+                                 (unsigned long long)a2);
+                        opti_ipc_log_push(shm, line);
+                    }
                 }
             }
         }
