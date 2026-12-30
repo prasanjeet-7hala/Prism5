@@ -7207,14 +7207,16 @@ void opti_flip_pacer_get_stats(const OptiFlipPacer *p, OptiFlipPacerStats *out) 
             out->fg_gpu_ms     = 0.0f;
             out->generated_fps = 0.0f;
         }
-        /* Count native game flips when LSFG has rejected small present DCBs.
-         * Those passthrough frames bypass the worker's real-frame counter.
-         * Keep the worker metric authoritative for the normal path. */
-        if (!paused && !hook_stale &&
-            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
-            __atomic_load_n(&p->stat_lsfg_hook_small_dcb, __ATOMIC_RELAXED) != 0u) {
+        /* The hook remains the fallback when the worker has no real-FPS
+         * sample yet. When LSFG rejects small present DCBs, use its native
+         * cadence even if the worker has a partial sample: those passthrough
+         * frames bypass the worker's real-frame counter. */
+        if (!paused && !hook_stale) {
             const uint32_t hook_mfps = __atomic_load_n(&p->stat_hook_real_mfps, __ATOMIC_ACQUIRE);
-            if (hook_mfps != 0u) {
+            const int lsfg_small_dcb =
+                __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+                __atomic_load_n(&p->stat_lsfg_hook_small_dcb, __ATOMIC_RELAXED) != 0u;
+            if (hook_mfps != 0u && (real_mfps == 0u || lsfg_small_dcb)) {
                 real_mfps = hook_mfps;
             }
         }
