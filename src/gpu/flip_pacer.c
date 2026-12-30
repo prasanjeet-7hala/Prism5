@@ -7207,11 +7207,12 @@ void opti_flip_pacer_get_stats(const OptiFlipPacer *p, OptiFlipPacerStats *out) 
             out->fg_gpu_ms     = 0.0f;
             out->generated_fps = 0.0f;
         }
-        /* Count the game's accepted native flip cadence as the real-frame
-         * rate. The worker counter only sees real frames Prism submitted;
-         * native passthrough frames during small-DCB standby bypass it and
-         * can make real FPS appear to equal generated FPS by coincidence. */
-        if (!paused && !hook_stale) {
+        /* Count native game flips when LSFG has rejected small present DCBs.
+         * Those passthrough frames bypass the worker's real-frame counter.
+         * Keep the worker metric authoritative for the normal path. */
+        if (!paused && !hook_stale &&
+            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+            __atomic_load_n(&p->stat_lsfg_hook_small_dcb, __ATOMIC_RELAXED) != 0u) {
             const uint32_t hook_mfps = __atomic_load_n(&p->stat_hook_real_mfps, __ATOMIC_ACQUIRE);
             if (hook_mfps != 0u) {
                 real_mfps = hook_mfps;
