@@ -6040,6 +6040,10 @@ int opti_injector_attach(OptiInjectSession         *sess,
         boot_mut.agc_submit_multi_dcb_got_va = eboot->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB];
         boot_mut.agc_submit_acb_got_va       = eboot->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_ACB];
         boot_mut.agc_submit_multi_acb_got_va = eboot->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB];
+        boot_mut.agc_submit_command_buffer_got_va =
+            eboot->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER];
+        boot_mut.agc_submit_multi_command_buffers_got_va =
+            eboot->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS];
         boot_mut.gnm_submit_cb_got_va        = eboot->dynsec_got[OPTI_DYNHOOK_GNM_SUBMIT_CB];
         boot_mut.vo_open_got_va              = eboot->dynsec_got[OPTI_DYNHOOK_VO_OPEN];
         boot_mut.dyn_set_flip_rate_got_va    = eboot->dynsec_got[OPTI_DYNHOOK_SET_FLIP_RATE];
@@ -6063,6 +6067,16 @@ int opti_injector_attach(OptiInjectSession         *sess,
         if (boot_mut.agc_submit_multi_acb_got_va == 0u) {
             boot_mut.agc_submit_multi_acb_got_va = find_aux_got_tier2_ps5(
                 pid, eboot, k_ps5_agcd, 2u, k_ps5_agc, 2u, "sceAgcDriverSubmitMultiAcbs", "HF3YllT3mXU");
+        }
+        if (boot_mut.agc_submit_command_buffer_got_va == 0u) {
+            boot_mut.agc_submit_command_buffer_got_va = find_aux_got_tier2_ps5(
+                pid, eboot, k_ps5_agcd, 2u, k_ps5_agc, 2u,
+                "sceAgcDriverSubmitCommandBuffer", "b4fpgH5ZXxQ");
+        }
+        if (boot_mut.agc_submit_multi_command_buffers_got_va == 0u) {
+            boot_mut.agc_submit_multi_command_buffers_got_va = find_aux_got_tier2_ps5(
+                pid, eboot, k_ps5_agcd, 2u, k_ps5_agc, 2u,
+                "sceAgcDriverSubmitMultiCommandBuffers", "Fj7r9EHzF38");
         }
         if (boot_mut.gnm_submit_cb_got_va == 0u) {
             boot_mut.gnm_submit_cb_got_va = find_aux_got_tier2_ps5(
@@ -6112,18 +6126,26 @@ int opti_injector_attach(OptiInjectSession         *sess,
         sess->tier2_got[OPTI_DYNHOOK_PSSR_WRITE]           = boot_mut.pssr_write_got_va;
         sess->tier2_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB] = boot_mut.agc_submit_multi_dcb_got_va;
         sess->tier2_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB] = boot_mut.agc_submit_multi_acb_got_va;
+        sess->tier2_got[OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER] =
+            boot_mut.agc_submit_command_buffer_got_va;
+        sess->tier2_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS] =
+            boot_mut.agc_submit_multi_command_buffers_got_va;
         if (boot_mut.agc_submit_dcb_got_va != 0u || boot_mut.agc_submit_multi_dcb_got_va != 0u ||
             boot_mut.agc_submit_acb_got_va != 0u || boot_mut.agc_submit_multi_acb_got_va != 0u ||
+            boot_mut.agc_submit_command_buffer_got_va != 0u ||
+            boot_mut.agc_submit_multi_command_buffers_got_va != 0u ||
             boot_mut.gnm_submit_cb_got_va != 0u ||
             boot_mut.pssr_size_got_va != 0u || boot_mut.pssr_write_got_va != 0u || got_va != 0u) {
             boot_mut.has_dynsec_got_map = 1u;
         }
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "autodetect",
-                       "tier2_got: dcb=%#llx/%#llx acb=%#llx/%#llx gnm=%#llx pssr=%#llx/%#llx fn_dcb=%#llx",
+                       "tier2_got: dcb=%#llx/%#llx acb=%#llx/%#llx cb=%#llx/%#llx gnm=%#llx pssr=%#llx/%#llx fn_dcb=%#llx",
                        (unsigned long long)boot_mut.agc_submit_dcb_got_va,
                        (unsigned long long)boot_mut.agc_submit_multi_dcb_got_va,
                        (unsigned long long)boot_mut.agc_submit_acb_got_va,
                        (unsigned long long)boot_mut.agc_submit_multi_acb_got_va,
+                       (unsigned long long)boot_mut.agc_submit_command_buffer_got_va,
+                       (unsigned long long)boot_mut.agc_submit_multi_command_buffers_got_va,
                        (unsigned long long)boot_mut.gnm_submit_cb_got_va,
                        (unsigned long long)boot_mut.pssr_size_got_va,
                        (unsigned long long)boot_mut.pssr_write_got_va,

@@ -1348,6 +1348,8 @@ static void attach_to_game(OptiDaemon            *d,
     d->adapter_ctx.agc_submit_multi_dcb_got_va = eboot_info->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB];
     d->adapter_ctx.agc_submit_acb_got_va       = eboot_info->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_ACB];
     d->adapter_ctx.agc_submit_multi_acb_got_va = eboot_info->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB];
+    d->adapter_ctx.agc_submit_command_buffer_got_va = eboot_info->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER];
+    d->adapter_ctx.agc_submit_multi_command_buffers_got_va = eboot_info->dynsec_got[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS];
     d->adapter_ctx.gnm_submit_cb_got_va        = eboot_info->dynsec_got[OPTI_DYNHOOK_GNM_SUBMIT_CB];
     d->adapter_ctx.pssr_size_got_va      = eboot_info->dynsec_got[OPTI_DYNHOOK_PSSR_SIZE];
     d->adapter_ctx.pssr_write_got_va     = eboot_info->dynsec_got[OPTI_DYNHOOK_PSSR_WRITE];

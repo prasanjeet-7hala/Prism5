@@ -27,10 +27,10 @@ extern "C" {
 #endif
 
 #define OPTI_IPC_MAGIC         UINT64_C(0x31435049354D5250) /* "PRM5IPC1" */
-#define OPTI_IPC_VERSION       2u
+#define OPTI_IPC_VERSION       3u
 
 #define OPTI_BOOTSTRAP_MAGIC   UINT64_C(0x31544F42354D5250) /* "PRM5BOT1" */
-#define OPTI_BOOTSTRAP_VERSION 2u
+#define OPTI_BOOTSTRAP_VERSION 3u
 
 /* =========================================================================
  * Daemon & In-Game Lifecycle States
@@ -185,7 +185,7 @@ typedef struct OptiRuntimeTelemetry {
 /* =========================================================================
  * Structured Zero-INI Auto-Attach Diagnostics (Web UI /api/report & Logs)
  * ========================================================================= */
-#define OPTI_AUTO_DIAG_MAX_HOOKS        16u
+#define OPTI_AUTO_DIAG_MAX_HOOKS        18u
 #define OPTI_AUTO_DIAG_MAX_UNMATCHED    48u
 #define OPTI_AUTO_DIAG_MAX_ADAPTERS     6u
 #define OPTI_AUTO_DIAG_MAX_MISSING_CAND 12u
@@ -206,7 +206,7 @@ static inline const char *opti_dynsec_hook_status_name(uint32_t st) {
     }
 }
 
-/* Canonical fixed indices into OptiAutoDiag.dynsec_hooks[16] */
+/* Canonical fixed indices into OptiAutoDiag.dynsec_hooks[] */
 typedef enum OptiDynsecHookIndex {
     OPTI_DYNHOOK_REG_BUFS2            = 0u,  /* sceVideoOutRegisterBuffers2       (rKBUtgRrtbk) */
     OPTI_DYNHOOK_AGC_DCB_FLIP         = 1u,  /* sceAgcDcbSetFlip                  (YUeqkyT7mEQ) */
@@ -223,7 +223,9 @@ typedef enum OptiDynsecHookIndex {
     OPTI_DYNHOOK_PSSR_SIZE            = 12u, /* libScePsml_mfsr2 size             (ZLL31lzzxr4) */
     OPTI_DYNHOOK_PSSR_WRITE           = 13u, /* libScePsml_mfsr2 write            (lrJwpLjKXRc) */
     OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB = 14u, /* sceAgcDriverSubmitMultiDcbs       (6UzEidRZwkg) */
-    OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB = 15u  /* sceAgcDriverSubmitMultiAcbs       (HF3YllT3mXU) */
+    OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB = 15u, /* sceAgcDriverSubmitMultiAcbs       (HF3YllT3mXU) */
+    OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER = 16u, /* sceAgcDriverSubmitCommandBuffer (b4fpgH5ZXxQ) */
+    OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS = 17u /* sceAgcDriverSubmitMultiCommandBuffers (Fj7r9EHzF38) */
 } OptiDynsecHookIndex;
 
 typedef struct OptiDynsecHookEntry {
@@ -466,6 +468,8 @@ typedef struct OptiModuleBootstrap {
     uint64_t fn_agc_suspend_point;        /* Pre-resolved sceAgcSuspendPoint VA */
     uint64_t agc_submit_multi_dcb_got_va; /* sceAgcDriverSubmitMultiDcbs (6UzEidRZwkg) */
     uint64_t agc_submit_multi_acb_got_va; /* sceAgcDriverSubmitMultiAcbs (HF3YllT3mXU) */
+    uint64_t agc_submit_command_buffer_got_va; /* sceAgcDriverSubmitCommandBuffer (b4fpgH5ZXxQ) */
+    uint64_t agc_submit_multi_command_buffers_got_va; /* sceAgcDriverSubmitMultiCommandBuffers (Fj7r9EHzF38) */
     uint64_t vk_win_rsv_va;               /* Pre-reserved 32-bit VA window in [0x2_0002_0000..0x3_0000_0000) */
     uint64_t vk_win_rsv_bytes;            /* Pre-reserved span in bytes (0 if none; released on init/shutdown) */
 } OptiModuleBootstrap;

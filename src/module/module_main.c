@@ -1291,7 +1291,9 @@ static int module_detect_host_uses_agc(const OptiModuleBootstrap *boot) {
             module_got_slot_is_bound(boot->agc_submit_dcb_got_va,       boot->eboot_base, boot->eboot_size) ||
             module_got_slot_is_bound(boot->agc_submit_multi_dcb_got_va, boot->eboot_base, boot->eboot_size) ||
             module_got_slot_is_bound(boot->agc_submit_acb_got_va,       boot->eboot_base, boot->eboot_size) ||
-            module_got_slot_is_bound(boot->agc_submit_multi_acb_got_va, boot->eboot_base, boot->eboot_size))
+            module_got_slot_is_bound(boot->agc_submit_multi_acb_got_va, boot->eboot_base, boot->eboot_size) ||
+            module_got_slot_is_bound(boot->agc_submit_command_buffer_got_va, boot->eboot_base, boot->eboot_size) ||
+            module_got_slot_is_bound(boot->agc_submit_multi_command_buffers_got_va, boot->eboot_base, boot->eboot_size))
                ? 1
                : 0;
 }
@@ -1721,6 +1723,8 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
             m->adapter_ctx.agc_submit_multi_dcb_got_va = m->boot_copy.agc_submit_multi_dcb_got_va;
             m->adapter_ctx.agc_submit_acb_got_va       = m->boot_copy.agc_submit_acb_got_va;
             m->adapter_ctx.agc_submit_multi_acb_got_va = m->boot_copy.agc_submit_multi_acb_got_va;
+            m->adapter_ctx.agc_submit_command_buffer_got_va = m->boot_copy.agc_submit_command_buffer_got_va;
+            m->adapter_ctx.agc_submit_multi_command_buffers_got_va = m->boot_copy.agc_submit_multi_command_buffers_got_va;
             m->adapter_ctx.gnm_submit_cb_got_va        = m->boot_copy.gnm_submit_cb_got_va;
             m->adapter_ctx.pssr_size_got_va      = m->boot_copy.pssr_size_got_va;
             m->adapter_ctx.pssr_write_got_va     = m->boot_copy.pssr_write_got_va;

@@ -246,7 +246,7 @@ uint64_t opti_ps5_find_got_by_nid_checked(const uint8_t *pltrela_bytes,
                                           int          (*is_valid)(void *ctx, uint64_t got_va),
                                           void          *ctx);
 
-/* Single-pass multi-NID dynsec scanner over BOTH pltrela AND rela (14 Sony SDK hooks +
+/* Single-pass multi-NID dynsec scanner over BOTH pltrela AND rela (18 Sony SDK hooks +
  * up to 48 unmatched libSceAgc/VideoOut/Gnm/Pssr/Psml graphics NIDs for diagnostics). */
 typedef struct OptiDynsecNidSpec {
     const char *name;

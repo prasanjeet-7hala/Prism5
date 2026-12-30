@@ -6789,6 +6789,8 @@ typedef struct OptiProbeState {
     int                multi_got_hooked;
     int                acb_got_hooked;
     int                multi_acb_got_hooked;
+    int                command_buffer_got_hooked;
+    int                multi_command_buffers_got_hooked;
     uint8_t            is_ue_engine;
     uint8_t            pbz_base;
     uint8_t            pbz_array_rejected;
@@ -6805,6 +6807,10 @@ typedef struct OptiProbeState {
     uint64_t           orig_acb_submit_fn;
     uint64_t           multi_acb_submit_got_va;
     uint64_t           orig_multi_acb_submit_fn;
+    uint64_t           command_buffer_got_va;
+    uint64_t           orig_command_buffer_fn;
+    uint64_t           multi_command_buffers_got_va;
+    uint64_t           orig_multi_command_buffers_fn;
     void              *shared_state;
     OptiAdapterContext ctx;
     OptiProbeResult    last_result;
@@ -10327,6 +10333,7 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
                                            uint64_t              a1,
                                            uint64_t              a2,
                                            uint64_t              a3,
+                                           int                   queue_context_ptr,
                                            OptiFgSubmitAppendFn  app_cb,
                                            void                 *app_user,
                                            uint8_t              *lay_out,
@@ -10353,7 +10360,20 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
     int            ib_tmp   = 0;
     uint32_t       di;
 
-    if ((cached >> 24) != 0u) {
+    if (queue_context_ptr) {
+        /* SubmitMultiCommandBuffers(context, command_buffers, sizes, count).
+         * Keep this route constrained to its queue-context ABI; a context pointer
+         * must never be interpreted as a DCB array or as splice-control arguments. */
+        if (a3 >= 1u && a3 <= 256u &&
+            opti_probe_try_par_arrays(a1, a2, (uint32_t)a3, 0,
+                                      &wc0_tmp, &w0_tmp, &ib_tmp)) {
+            lay      = OPTI_LAY_E_QPAR;
+            is_bytes = ib_tmp ? 1u : 0u;
+            ptrs_va  = a1;
+            sizes_va = a2;
+            cnt      = (uint32_t)a3;
+        }
+    } else if ((cached >> 24) != 0u) {
         const uint8_t c_lay = (uint8_t)(cached & 0xFFu);
         if (c_lay == OPTI_LAY_D_PAR && a2 >= 1u && a2 <= 256u) {
             lay      = c_lay;
@@ -10379,7 +10399,7 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
             }
         }
     }
-    if (cnt == 0u) {
+    if (!queue_context_ptr && cnt == 0u) {
         if (a0 <= 0xFFFFu && a3 >= 1u && a3 <= 256u &&
             opti_probe_try_par_arrays(a1, a2, (uint32_t)a3, 0, &wc0_tmp, &w0_tmp, &ib_tmp)) {
             lay      = OPTI_LAY_E_QPAR;
@@ -10596,17 +10616,77 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
 }
 
 /*
+ * sceAgcDriverSubmitCommandBuffer(queue_context, packet) uses a queue-context pointer
+ * plus the same 16-byte address/word-count descriptor carried by SubmitDcb. When the
+ * exact SetFlip packet is in this command buffer, submit its staged FG IB as the next
+ * command on the same context. That preserves native submit order without editing the
+ * game's descriptor or command memory.
+ */
+static int64_t opti_probe_submit_command_buffer_hook(uint64_t a0, uint64_t a1,
+                                                     uint64_t a2, uint64_t a3,
+                                                     uint64_t a4, uint64_t a5) {
+    typedef int64_t (*OptiSubmitCommandBufferFn)(uint64_t context, uint64_t packet);
+    OptiFgSubmitAppendFn app_cb = NULL;
+    void *app_user = NULL;
+    uint64_t orig_fn;
+    uint64_t app_va = 0u;
+    uint32_t app_wc = 0u;
+    uint32_t stride = 0u;
+    uint32_t dcb_wc = 0u;
+    int do_append = 0;
+    OptiProbeAgcSubmitDesc desc;
+    int64_t rc;
+
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    __atomic_fetch_add(&g_probe_inflight, 1u, __ATOMIC_ACQ_REL);
+    orig_fn = __atomic_load_n(&g_probe_state.orig_command_buffer_fn, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_probe_state.installed, __ATOMIC_ACQUIRE) && orig_fn &&
+        opti_probe_fg_append_is_active(&app_cb, &app_user)) {
+        opti_mem_vma_epoch_begin();
+        if (opti_probe_try_desc_array(a1, 1u, &stride, &dcb_wc, NULL) &&
+            stride == sizeof(desc) &&
+            opti_mem_readable_span(a1, sizeof(desc)) >= sizeof(desc)) {
+            memcpy(&desc, (const void *)(uintptr_t)a1, sizeof(desc));
+            if (desc.words && desc.word_count == dcb_wc &&
+                opti_probe_fg_append_match_chain((uint64_t)(uintptr_t)desc.words, dcb_wc,
+                                                 app_cb, app_user, &app_va, &app_wc) == 1 &&
+                app_va != 0u && app_wc > 0u) {
+                do_append = 1;
+            }
+        }
+        opti_mem_vma_epoch_end();
+    }
+
+    rc = orig_fn ? ((OptiSubmitCommandBufferFn)(uintptr_t)orig_fn)(a0, a1) : 0;
+    if (do_append) {
+        if (rc == 0) {
+            OptiProbeAgcSubmitDesc append_desc = desc;
+            append_desc.words = (const uint32_t *)(uintptr_t)app_va;
+            append_desc.word_count = app_wc;
+            if (((OptiSubmitCommandBufferFn)(uintptr_t)orig_fn)(a0,
+                    (uint64_t)(uintptr_t)&append_desc) != 0) {
+                (void)app_cb(app_user, app_va, 0u, NULL, NULL);
+            }
+        } else {
+            (void)app_cb(app_user, app_va, 0u, NULL, NULL);
+        }
+    }
+    __atomic_fetch_sub(&g_probe_inflight, 1u, __ATOMIC_RELEASE);
+    return rc;
+}
+
+/*
  * VMA-safe 6-REGISTER HOOK for sceAgcDriverSubmitMultiDcbs (6UzEidRZwkg):
  * Performs atomic BSS-staged IB1 batch expansion (D_par / A / B / D_a0 / D_a1) when staged,
  * plus atomic render-thread FG IB1 append on small present DCBs.
  */
-static int64_t opti_probe_submit_multi_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
-                                                uint64_t a3, uint64_t a4, uint64_t a5) {
+static int64_t opti_probe_submit_multi_common(uint64_t orig_fn, int queue_context_ptr,
+                                              uint64_t a0, uint64_t a1, uint64_t a2,
+                                              uint64_t a3, uint64_t a4, uint64_t a5) {
     OptiProbeSubmitSplitCtx *sctx          = NULL;
     int                      have_stage    = 0;
     OptiFgSubmitAppendFn     app_cb        = NULL;
     void                    *app_user      = NULL;
-    uint64_t                 orig_fn;
     uint64_t                 app_va        = 0u;
     uint32_t                 app_wc        = 0u;
     uint8_t                  app_lay       = OPTI_LAY_NONE;
@@ -10622,10 +10702,9 @@ static int64_t opti_probe_submit_multi_dcb_hook(uint64_t a0, uint64_t a1, uint64
     int                      inspected     = 0;
 
     __atomic_fetch_add(&g_probe_inflight, 1u, __ATOMIC_ACQ_REL);
-    orig_fn = __atomic_load_n(&g_probe_state.orig_multi_submit_fn, __ATOMIC_ACQUIRE);
-
     if (__atomic_load_n(&g_probe_state.installed, __ATOMIC_ACQUIRE)) {
-        if (!opti_probe_is_idle_bypass_rt(__atomic_load_n(&g_probe_live.armed, __ATOMIC_RELAXED))) {
+        if (!queue_context_ptr &&
+            !opti_probe_is_idle_bypass_rt(__atomic_load_n(&g_probe_live.armed, __ATOMIC_RELAXED))) {
             if (orig_fn && __atomic_exchange_n(&g_split_stage_busy, 1u, __ATOMIC_ACQ_REL) == 0u) {
                 have_stage = 1;
                 sctx       = &g_split_stage.sctx;
@@ -10643,7 +10722,8 @@ static int64_t opti_probe_submit_multi_dcb_hook(uint64_t a0, uint64_t a1, uint64
         }
         if (orig_fn && opti_probe_fg_append_is_active(&app_cb, &app_user)) {
             opti_mem_vma_epoch_begin();
-            if (opti_probe_scan_multi_fg_append(a0, a1, a2, a3, app_cb, app_user,
+            if (opti_probe_scan_multi_fg_append(a0, a1, a2, a3, queue_context_ptr,
+                                                app_cb, app_user,
                                                 &app_lay, &app_is_b, &app_stride,
                                                 &app_cnt, &app_match_idx,
                                                 &app_arr_va, &app_ptrs_va, &app_sizes_va,
@@ -10714,6 +10794,21 @@ static int64_t opti_probe_submit_multi_dcb_hook(uint64_t a0, uint64_t a1, uint64
     }
     __atomic_fetch_sub(&g_probe_inflight, 1u, __ATOMIC_RELEASE);
     return rc;
+}
+
+static int64_t opti_probe_submit_multi_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                uint64_t a3, uint64_t a4, uint64_t a5) {
+    const uint64_t orig_fn = __atomic_load_n(&g_probe_state.orig_multi_submit_fn, __ATOMIC_ACQUIRE);
+    return opti_probe_submit_multi_common(orig_fn, 0, a0, a1, a2, a3, a4, a5);
+}
+
+/* Queue-context variant: SubmitMultiCommandBuffers(context, ptrs, sizes, count). */
+static int64_t opti_probe_submit_multi_command_buffers_hook(uint64_t a0, uint64_t a1,
+                                                            uint64_t a2, uint64_t a3,
+                                                            uint64_t a4, uint64_t a5) {
+    const uint64_t orig_fn = __atomic_load_n(&g_probe_state.orig_multi_command_buffers_fn,
+                                              __ATOMIC_ACQUIRE);
+    return opti_probe_submit_multi_common(orig_fn, 1, a0, a1, a2, a3, a4, a5);
 }
 
 /*
@@ -10791,16 +10886,19 @@ static int opti_probe_got_target_is_lazy_plt(const OptiAdapterContext *ctx, uint
 
 /*
  * Attempt to hook one AGC submit GOT slot (0=SubmitDcb, 1=SubmitMultiDcbs,
- * 2=SubmitAcb [read-only], 3=SubmitMultiAcbs [read-only]) while holding
+ * 2=SubmitAcb [read-only], 3=SubmitMultiAcbs [read-only],
+ * 4=SubmitCommandBuffer, 5=SubmitMultiCommandBuffers) while holding
  * g_probe_got_lock. Returns 1 if newly hooked, 0 if skipped/still-lazy, -1 on error.
  */
 static int opti_probe_try_hook_slot_locked(uint32_t idx, int *still_lazy_out) {
     const OptiAdapterContext *ctx    = &g_probe_state.ctx;
-    const uint64_t            vas[4] = {
+    const uint64_t            vas[6] = {
         ctx->agc_submit_dcb_got_va,
         ctx->agc_submit_multi_dcb_got_va,
         ctx->agc_submit_acb_got_va,
-        ctx->agc_submit_multi_acb_got_va
+        ctx->agc_submit_multi_acb_got_va,
+        ctx->agc_submit_command_buffer_got_va,
+        ctx->agc_submit_multi_command_buffers_got_va
     };
     uint64_t  got_va;
     uint64_t  hook_fn;
@@ -10814,7 +10912,7 @@ static int opti_probe_try_hook_slot_locked(uint32_t idx, int *still_lazy_out) {
     if (still_lazy_out) {
         *still_lazy_out = 0;
     }
-    if (idx >= 4u) {
+    if (idx >= 6u) {
         return 0;
     }
     got_va = vas[idx];
@@ -10845,11 +10943,23 @@ static int opti_probe_try_hook_slot_locked(uint32_t idx, int *still_lazy_out) {
         orig_fn_dst = &g_probe_state.orig_acb_submit_fn;
         hooked_dst  = &g_probe_state.acb_got_hooked;
         break;
-    default:
+    case 3u:
         hook_fn     = (uint64_t)(uintptr_t)&opti_probe_submit_multi_acb_hook;
         got_va_dst  = &g_probe_state.multi_acb_submit_got_va;
         orig_fn_dst = &g_probe_state.orig_multi_acb_submit_fn;
         hooked_dst  = &g_probe_state.multi_acb_got_hooked;
+        break;
+    case 4u:
+        hook_fn     = (uint64_t)(uintptr_t)&opti_probe_submit_command_buffer_hook;
+        got_va_dst  = &g_probe_state.command_buffer_got_va;
+        orig_fn_dst = &g_probe_state.orig_command_buffer_fn;
+        hooked_dst  = &g_probe_state.command_buffer_got_hooked;
+        break;
+    default:
+        hook_fn     = (uint64_t)(uintptr_t)&opti_probe_submit_multi_command_buffers_hook;
+        got_va_dst  = &g_probe_state.multi_command_buffers_got_va;
+        orig_fn_dst = &g_probe_state.orig_multi_command_buffers_fn;
+        hooked_dst  = &g_probe_state.multi_command_buffers_got_hooked;
         break;
     }
 
@@ -10884,7 +10994,7 @@ static int opti_probe_try_hook_slot_locked(uint32_t idx, int *still_lazy_out) {
 }
 
 /*
- * Idempotently retry any SubmitDcb / SubmitMultiDcbs / SubmitAcb / SubmitMultiAcbs
+ * Idempotently retry any AGC submit GOTs
  * GOT slots that were still pointing at lazy .plt stubs during opti_probe_install().
  */
 static int opti_probe_retry_lazy_gots(int nonblocking) {
@@ -10892,7 +11002,7 @@ static int opti_probe_retry_lazy_gots(int nonblocking) {
     uint32_t next_pending = 0u;
     uint32_t i;
     int      newly_hooked = 0;
-    int      h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+    int      h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0;
 
     if (!__atomic_load_n(&g_probe_state.installed, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&g_probe_state.lazy_pending_mask, __ATOMIC_ACQUIRE) == 0u) {
@@ -10914,7 +11024,7 @@ static int opti_probe_retry_lazy_gots(int nonblocking) {
     }
 
     pending = __atomic_load_n(&g_probe_state.lazy_pending_mask, __ATOMIC_ACQUIRE);
-    for (i = 0u; i < 4u; ++i) {
+    for (i = 0u; i < 6u; ++i) {
         int still_lazy = 0;
         int rc;
         if ((pending & (1u << i)) == 0u) {
@@ -10934,9 +11044,11 @@ static int opti_probe_retry_lazy_gots(int nonblocking) {
         h1 = g_probe_state.multi_got_hooked;
         h2 = g_probe_state.acb_got_hooked;
         h3 = g_probe_state.multi_acb_got_hooked;
+        h4 = g_probe_state.command_buffer_got_hooked;
+        h5 = g_probe_state.multi_command_buffers_got_hooked;
         snprintf(g_probe_last_diag, sizeof(g_probe_last_diag),
-                 "live_submit_hooked (dcb=%d mdcb=%d acb=%d macb=%d)",
-                 h0, h1, h2, h3);
+                 "live_submit_hooked (dcb=%d mdcb=%d acb=%d macb=%d cb=%d mcb=%d)",
+                 h0, h1, h2, h3, h4, h5);
         if (__atomic_load_n(&g_probe_live.dcb_submits_seen, __ATOMIC_ACQUIRE) == 0u &&
             __atomic_load_n(&g_probe_live.acb_submits_seen, __ATOMIC_ACQUIRE) == 0u &&
             !(g_probe_state.ctx.config != NULL &&
@@ -10952,8 +11064,8 @@ static int opti_probe_retry_lazy_gots(int nonblocking) {
         if (shm && opti_ipc_is_valid(shm)) {
             char line[OPTI_LOG_LINE_LEN];
             snprintf(line, sizeof(line),
-                     "[autodetect] dcb_probe: lazy GOT hooked (dcb=%d mdcb=%d acb=%d macb=%d)",
-                     h0, h1, h2, h3);
+                     "[autodetect] dcb_probe: lazy GOT hooked (dcb=%d mdcb=%d acb=%d macb=%d cb=%d mcb=%d)",
+                     h0, h1, h2, h3, h4, h5);
             opti_ipc_log_push(shm, line);
         }
     }
@@ -11212,6 +11324,8 @@ static int opti_probe_detect(const OptiAdapterContext *ctx, int *confidence_out)
     int has_multi;
     int has_acb;
     int has_macb;
+    int has_cb;
+    int has_mcb;
     if (!ctx) {
         snprintf(g_probe_last_diag, sizeof(g_probe_last_diag), "null_ctx");
         return -1;
@@ -11221,13 +11335,17 @@ static int opti_probe_detect(const OptiAdapterContext *ctx, int *confidence_out)
     has_multi  = (ctx->agc_submit_multi_dcb_got_va != 0u && (ctx->agc_submit_multi_dcb_got_va & 7ull) == 0u);
     has_acb    = (ctx->agc_submit_acb_got_va != 0u && (ctx->agc_submit_acb_got_va & 7ull) == 0u);
     has_macb   = (ctx->agc_submit_multi_acb_got_va != 0u && (ctx->agc_submit_multi_acb_got_va & 7ull) == 0u);
-    if (has_single || has_multi || has_acb || has_macb) {
+    has_cb     = (ctx->agc_submit_command_buffer_got_va != 0u &&
+                  (ctx->agc_submit_command_buffer_got_va & 7ull) == 0u);
+    has_mcb    = (ctx->agc_submit_multi_command_buffers_got_va != 0u &&
+                  (ctx->agc_submit_multi_command_buffers_got_va & 7ull) == 0u);
+    if (has_single || has_multi || has_acb || has_macb || has_cb || has_mcb) {
         if (confidence_out) {
             *confidence_out = 55;
         }
         snprintf(g_probe_last_diag, sizeof(g_probe_last_diag),
-                 "ready_live_submit (dcb=%d mdcb=%d acb=%d macb=%d)",
-                 has_single, has_multi, has_acb, has_macb);
+                 "ready_live_submit (dcb=%d mdcb=%d acb=%d macb=%d cb=%d mcb=%d)",
+                 has_single, has_multi, has_acb, has_macb, has_cb, has_mcb);
     } else {
         if (confidence_out) {
             *confidence_out = 20;
@@ -11292,7 +11410,7 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
                      __ATOMIC_RELEASE);
     __atomic_store_n(&g_probe_state.shared_state, ctx->shared_state, __ATOMIC_RELEASE);
 
-    for (i = 0u; i < 4u; ++i) {
+    for (i = 0u; i < 6u; ++i) {
         int still_lazy = 0;
         (void)opti_probe_try_hook_slot_locked(i, &still_lazy);
         if (still_lazy) {
@@ -11302,15 +11420,21 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
     __atomic_store_n(&g_probe_state.lazy_pending_mask, pending, __ATOMIC_RELEASE);
 
     if (g_probe_state.got_hooked || g_probe_state.multi_got_hooked ||
-        g_probe_state.acb_got_hooked || g_probe_state.multi_acb_got_hooked) {
+        g_probe_state.acb_got_hooked || g_probe_state.multi_acb_got_hooked ||
+        g_probe_state.command_buffer_got_hooked ||
+        g_probe_state.multi_command_buffers_got_hooked) {
         snprintf(g_probe_last_diag, sizeof(g_probe_last_diag),
-                 "live_submit_hooked (dcb=%d mdcb=%d acb=%d macb=%d)",
+                 "live_submit_hooked (dcb=%d mdcb=%d acb=%d macb=%d cb=%d mcb=%d)",
                  g_probe_state.got_hooked,
                  g_probe_state.multi_got_hooked,
                  g_probe_state.acb_got_hooked,
-                 g_probe_state.multi_acb_got_hooked);
+                 g_probe_state.multi_acb_got_hooked,
+                 g_probe_state.command_buffer_got_hooked,
+                 g_probe_state.multi_command_buffers_got_hooked);
     } else if (ctx->agc_submit_dcb_got_va != 0u || ctx->agc_submit_multi_dcb_got_va != 0u ||
-               ctx->agc_submit_acb_got_va != 0u || ctx->agc_submit_multi_acb_got_va != 0u) {
+               ctx->agc_submit_acb_got_va != 0u || ctx->agc_submit_multi_acb_got_va != 0u ||
+               ctx->agc_submit_command_buffer_got_va != 0u ||
+               ctx->agc_submit_multi_command_buffers_got_va != 0u) {
         snprintf(g_probe_last_diag, sizeof(g_probe_last_diag),
                  "passive_submit_got_unready");
     } else {
@@ -11334,6 +11458,8 @@ static void opti_probe_uninstall(OptiAdapterContext *ctx) {
     const uint64_t multi_hook_fn     = (uint64_t)(uintptr_t)&opti_probe_submit_multi_dcb_hook;
     const uint64_t acb_hook_fn       = (uint64_t)(uintptr_t)&opti_probe_submit_acb_hook;
     const uint64_t multi_acb_hook_fn = (uint64_t)(uintptr_t)&opti_probe_submit_multi_acb_hook;
+    const uint64_t cb_hook_fn        = (uint64_t)(uintptr_t)&opti_probe_submit_command_buffer_hook;
+    const uint64_t mcb_hook_fn       = (uint64_t)(uintptr_t)&opti_probe_submit_multi_command_buffers_hook;
     uint32_t       spins;
     int            locked;
     (void)ctx;
@@ -11380,6 +11506,20 @@ static void opti_probe_uninstall(OptiAdapterContext *ctx) {
                                        multi_acb_hook_fn,
                                        g_probe_state.orig_multi_acb_submit_fn);
     }
+    if (g_probe_state.command_buffer_got_hooked &&
+        g_probe_state.command_buffer_got_va != 0u &&
+        g_probe_state.orig_command_buffer_fn != 0u) {
+        (void)opti_mem_write_relro_ptr(g_probe_state.command_buffer_got_va,
+                                       cb_hook_fn,
+                                       g_probe_state.orig_command_buffer_fn);
+    }
+    if (g_probe_state.multi_command_buffers_got_hooked &&
+        g_probe_state.multi_command_buffers_got_va != 0u &&
+        g_probe_state.orig_multi_command_buffers_fn != 0u) {
+        (void)opti_mem_write_relro_ptr(g_probe_state.multi_command_buffers_got_va,
+                                       mcb_hook_fn,
+                                       g_probe_state.orig_multi_command_buffers_fn);
+    }
     if (locked) {
         opti_probe_got_unlock();
     }
@@ -11419,6 +11559,12 @@ static void opti_probe_uninstall(OptiAdapterContext *ctx) {
         g_probe_state.multi_acb_got_hooked     = 0;
         g_probe_state.multi_acb_submit_got_va  = 0u;
         g_probe_state.orig_multi_acb_submit_fn = 0u;
+        g_probe_state.command_buffer_got_hooked = 0;
+        g_probe_state.command_buffer_got_va = 0u;
+        g_probe_state.orig_command_buffer_fn = 0u;
+        g_probe_state.multi_command_buffers_got_hooked = 0;
+        g_probe_state.multi_command_buffers_got_va = 0u;
+        g_probe_state.orig_multi_command_buffers_fn = 0u;
         __atomic_store_n(&g_probe_state.shared_state, NULL, __ATOMIC_RELEASE);
     }
 }

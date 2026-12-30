@@ -306,7 +306,7 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             assert(fin.dcb_splice_queue == (uint8_t)OPTI_SPLICE_QUEUE_ACB);
         }
 
-        /* Wave 1 (#433 / #431) contract invariants: v2 IPC/bootstrap + OptiAutoDiag seqlock + Wave 2 adapter ctx */
+        /* IPC/bootstrap v3 + OptiAutoDiag seqlock + queue-context AGC submit adapter contract. */
         assert(strlen(OPTI_BUILD_GIT_SHA) > 0u);
         assert(OPTI_VERSION_MAJOR == 0u && OPTI_VERSION_MINOR == 2u && OPTI_VERSION_PATCH == 0u);
         assert(strcmp(OPTI_VERSION_BASE_STR, "0.2.0-alpha") == 0);
@@ -314,11 +314,13 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
                        strlen(OPTI_VERSION_BASE_STR) + 2u) == 0);
         assert(strstr(OPTI_VERSION_STR, OPTI_BUILD_GIT_SHA) != NULL);
         assert(OPTI_VERSION_STR[strlen(OPTI_VERSION_STR) - 1u] == ')');
-        assert(OPTI_IPC_VERSION == 2u);
-        assert(OPTI_BOOTSTRAP_VERSION == 2u);
-        assert(OPTI_AUTO_DIAG_MAX_HOOKS == 16u);
+        assert(OPTI_IPC_VERSION == 3u);
+        assert(OPTI_BOOTSTRAP_VERSION == 3u);
+        assert(OPTI_AUTO_DIAG_MAX_HOOKS == 18u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB == 14u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB == 15u);
+        assert(OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER == 16u);
+        assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS == 17u);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_MISSING), "missing") == 0);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_FOUND_LAZY), "found_lazy") == 0);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_FOUND_BOUND), "found_bound") == 0);

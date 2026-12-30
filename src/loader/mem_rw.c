@@ -913,7 +913,7 @@ void opti_ps5_scan_pltrela_bounds(const uint8_t *rela_bytes,
                                     0u, 0u, 0u, span, min_va_inout, max_end_inout);
 }
 
-/* Canonical 16 Sony PS5 SDK NIDs (cryptographically SHA-1 verified) for universal zero-INI hooking */
+/* Canonical Sony PS5 SDK NIDs (cryptographically SHA-1 verified) for universal zero-INI hooking */
 const OptiDynsecNidSpec g_opti_dynsec_nid_specs[OPTI_AUTO_DIAG_MAX_HOOKS] = {
     { "RegisterBuffers2",   "rKBUtgRrtbk" }, /* OPTI_DYNHOOK_REG_BUFS2            */
     { "AgcDcbSetFlip",      "YUeqkyT7mEQ" }, /* OPTI_DYNHOOK_AGC_DCB_FLIP         */
@@ -930,7 +930,9 @@ const OptiDynsecNidSpec g_opti_dynsec_nid_specs[OPTI_AUTO_DIAG_MAX_HOOKS] = {
     { "PssrSize",           "ZLL31lzzxr4" }, /* OPTI_DYNHOOK_PSSR_SIZE            */
     { "PssrWrite",          "lrJwpLjKXRc" }, /* OPTI_DYNHOOK_PSSR_WRITE           */
     { "AgcSubmitMultiDcbs", "6UzEidRZwkg" }, /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB */
-    { "AgcSubmitMultiAcbs", "HF3YllT3mXU" }  /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB */
+    { "AgcSubmitMultiAcbs", "HF3YllT3mXU" }, /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB */
+    { "AgcSubmitCommandBuffer", "b4fpgH5ZXxQ" }, /* OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER */
+    { "AgcSubmitMultiCommandBuffers", "Fj7r9EHzF38" } /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS */
 };
 
 static int dynsec_decode_sce_b64_id(const char *s, size_t len) {
