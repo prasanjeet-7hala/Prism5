@@ -695,7 +695,66 @@ static int loader_quick_has_mem_diet(const OptiDaemon *d,
     }
     return 0;
 }
+
 #endif
+
+/*
+ * A versioned game profile may contain several copies of the same allocation
+ * budget. Check the entire group before writing any site, then verify the full
+ * group again afterward. This prevents a partially matching game update from
+ * receiving only some of the budget changes.
+ */
+static int loader_profile_mem_diet_sites_match(const OptiProfile *profile,
+                                               const char       *game_version,
+                                               uint64_t          eboot_base,
+                                               uint64_t          eboot_size,
+                                               uint32_t          console_model,
+                                               int               allow_original,
+                                               OptiMemReadFn     mem_read,
+                                               void             *mem_ctx) {
+    uint32_t i;
+    uint32_t matched = 0u;
+
+    if (!profile || eboot_base == 0u || !mem_read) {
+        return 0;
+    }
+    if (profile->min_game_version[0] != '\0' &&
+        (!game_version || game_version[0] == '\0' ||
+         strcmp(profile->min_game_version, game_version) != 0)) {
+        return 0;
+    }
+    for (i = 0u; i < profile->patch_count && i < OPTI_PROFILE_MAX_PATCHES; ++i) {
+        const OptiBytePatch *patch = &profile->patches[i];
+        uint8_t current[OPTI_PROFILE_MAX_PATCH_BYTES];
+
+        if (patch->category != OPTI_PATCH_CAT_MEM_DIET ||
+            patch->length == 0u || patch->length > OPTI_PROFILE_MAX_PATCH_BYTES) {
+            continue;
+        }
+        if (patch->required_model == 1u &&
+            console_model != (uint32_t)OPTI_CONSOLE_BASE &&
+            console_model != (uint32_t)OPTI_CONSOLE_UNKNOWN) {
+            continue;
+        }
+        if (patch->required_model == 2u && console_model != (uint32_t)OPTI_CONSOLE_PRO) {
+            continue;
+        }
+        if (eboot_size > 0u &&
+            (patch->offset >= eboot_size || patch->length > eboot_size - patch->offset)) {
+            return 0;
+        }
+        if (eboot_base + patch->offset < eboot_base ||
+            mem_read(mem_ctx, eboot_base + patch->offset, current, patch->length) != 0) {
+            return 0;
+        }
+        if (memcmp(current, patch->patch, patch->length) != 0 &&
+            (!allow_original || memcmp(current, patch->expected, patch->length) != 0)) {
+            return 0;
+        }
+        ++matched;
+    }
+    return matched > 0u;
+}
 
 /* =========================================================================
  * Attach Routine for ANY Running PS5 Game
@@ -1056,8 +1115,27 @@ static void attach_to_game(OptiDaemon            *d,
     d->patches_skipped          = 0u;
     d->mem_diet_patches_applied = 0u;
     if (d->active_profile.patch_count > 0u) {
-        const int has_model_diet = opti_profile_has_mem_diet_patches(&d->active_profile,
-                                                                     d->dmem.console_model);
+        int has_model_diet = opti_profile_has_mem_diet_patches(&d->active_profile,
+                                                               d->dmem.console_model);
+        int model_diet_preflight_ok = 0;
+        OptiConfig patch_cfg = d->cfg;
+
+        if (has_model_diet && d->dmem.diet_active) {
+            model_diet_preflight_ok = loader_profile_mem_diet_sites_match(
+                &d->active_profile, d->auto_diag_scratch.param_json_version,
+                eboot_base, eboot_size, d->dmem.console_model, 1,
+                opti_loader_mem_read_cb, &d->proc_mem_ctx);
+            if (!model_diet_preflight_ok) {
+                patch_cfg.mem_diet_mode = (uint32_t)OPTI_MEM_DIET_OFF;
+                opti_core_logf((uint8_t)OPTI_LOG_WARN, "patch",
+                               "mem_diet: refusing incomplete or wrong-version profile for %s (profile=%s game=%s)",
+                               proc->title_id,
+                               d->active_profile.min_game_version[0]
+                                   ? d->active_profile.min_game_version : "any",
+                               d->auto_diag_scratch.param_json_version[0]
+                                   ? d->auto_diag_scratch.param_json_version : "unknown");
+            }
+        }
         /*
          * Always invoke opti_profile_apply_patches() even when general patches
          * are disabled so mandatory -1 GiB OPTI_PATCH_CAT_MEM_DIET sites still
@@ -1067,43 +1145,22 @@ static void attach_to_game(OptiDaemon            *d,
                                          eboot_base,
                                          eboot_size,
                                          d->dmem.console_model,
-                                         &d->cfg,
+                                         &patch_cfg,
                                          opti_loader_mem_read_cb,
                                          opti_loader_mem_write_cb,
                                          &d->proc_mem_ctx,
                                          &d->patches_applied,
                                          &d->patches_skipped);
-        if (has_model_diet && d->dmem.diet_active && d->patches_applied > 0u) {
-            if (d->patches_skipped == 0u) {
+        if (has_model_diet && d->dmem.diet_active && model_diet_preflight_ok) {
+            if (loader_profile_mem_diet_sites_match(
+                    &d->active_profile, d->auto_diag_scratch.param_json_version,
+                    eboot_base, eboot_size, d->dmem.console_model, 0,
+                    opti_loader_mem_read_cb, &d->proc_mem_ctx)) {
                 d->mem_diet_patches_applied = 1u;
             } else {
-                uint32_t mi;
-                for (mi = 0u; mi < d->active_profile.patch_count && mi < OPTI_PROFILE_MAX_PATCHES; ++mi) {
-                    const OptiBytePatch *mp = &d->active_profile.patches[mi];
-                    uint8_t              cur[OPTI_PROFILE_MAX_PATCH_BYTES];
-                    if (mp->category != OPTI_PATCH_CAT_MEM_DIET ||
-                        mp->length == 0u || mp->length > OPTI_PROFILE_MAX_PATCH_BYTES) {
-                        continue;
-                    }
-                    if (mp->required_model == 1u &&
-                        d->dmem.console_model == (uint32_t)OPTI_CONSOLE_PRO) {
-                        continue;
-                    }
-                    if (mp->required_model == 2u &&
-                        d->dmem.console_model != (uint32_t)OPTI_CONSOLE_PRO) {
-                        continue;
-                    }
-                    if (eboot_size > 0u &&
-                        (mp->offset >= eboot_size || mp->length > eboot_size - mp->offset)) {
-                        continue;
-                    }
-                    if (opti_loader_mem_read_cb(&d->proc_mem_ctx, eboot_base + mp->offset,
-                                                cur, mp->length) == 0 &&
-                        memcmp(cur, mp->patch, mp->length) == 0) {
-                        d->mem_diet_patches_applied = 1u;
-                        break;
-                    }
-                }
+                opti_core_logf((uint8_t)OPTI_LOG_ERROR, "patch",
+                               "mem_diet: not all budget sites were patched for %s; module budget remains guarded",
+                               proc->title_id);
             }
         }
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "loader",

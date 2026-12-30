@@ -158,6 +158,7 @@ if missing_ui:
 
 prof_markers = [
     b"PPSA38500",          # Grand Theft Auto VI
+    b"PPSA01547",          # Grand Theft Auto VI 01.003.001
     b"Generic PS5 Title",  # Universal wildcard default.ini fallback
 ]
 missing_prof = [m.decode() for m in prof_markers if m not in data]
