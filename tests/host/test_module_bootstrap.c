@@ -5045,8 +5045,10 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     const int native_cursor_return = late_cursor == 14;
     const int gta_delayed_probe = late_cursor == 15 || late_cursor == 16;
     const int gta_recycled_append = late_cursor == 16;
+    const int gta_missing_append_buffers = late_cursor == 17;
+    const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers;
     if (native_cursor_return) late_cursor = 0;
-    if (gta_delayed_probe) late_cursor = 0;
+    if (gta_delayed_probe || gta_missing_append_buffers) late_cursor = 0;
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
     if (lazy_open) late_cursor = late_cursor == 9 ? 1 : 6;
     const int reset_before_submit = late_cursor == 7 || late_cursor == 8;
@@ -5091,7 +5093,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     fpc.orig_flip_va          = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
     fpc.gpu_label_va          = (uint64_t)(uintptr_t)&g_vrr_env.gpu_label;
     fpc.flip_is_agc_dcb       = 1u;
-    fpc.gta_vi_base           = gta_delayed_probe ? 1u : 0u;
+    fpc.gta_vi_base           = gta_lsfg_case ? 1u : 0u;
     fpc.hdmi_120hz_boot_state = 0u;
     fpc.mem_budget_bytes      = UINT64_C(256) << 20;
 
@@ -5119,13 +5121,13 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
     assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
 
-    if (gta_delayed_probe) {
+    if (gta_lsfg_case) {
         assert(opti_flip_pacer_begin_lsfg_update(&pacer) == 1);
     } else {
         assert(opti_flip_pacer_begin_swap_fg_update(&pacer) == 1);
     }
     for (i = 0u; i < 2u; ++i) {
-        if (gta_delayed_probe) {
+        if (gta_lsfg_case) {
             assert(opti_flip_pacer_set_swap_fg_slot_real_ex(&pacer, i, 0u, (int32_t)(i ^ 1u),
                                                             10, -1, 11, blk_words, body_words, 1u, 1u));
             assert(opti_flip_pacer_set_swap_fg_slot_real_ex(&pacer, i, 1u, (int32_t)(i ^ 1u),
@@ -5142,8 +5144,8 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         }
     }
     opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen,
-                                          gta_delayed_probe ? (uint32_t)OPTI_FG_LSFG
-                                                            : (uint32_t)OPTI_FG_FSR3,
+                                          gta_lsfg_case ? (uint32_t)OPTI_FG_LSFG
+                                                        : (uint32_t)OPTI_FG_FSR3,
                                           (uint32_t)OPTI_FG_MULT_X2, 0x5555u, NULL, NULL, 1u);
     __atomic_store_n(&pacer.refresh_measured, 1u, __ATOMIC_RELEASE);
 
@@ -5214,7 +5216,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(!pacer.rt_append_need_bufs && pacer.rt_append_probes == 1u);
         assert(g_mock_vo.orig_calls == 3u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
-    } else if (!gta_delayed_probe) {
+    } else if (!gta_delayed_probe && !gta_missing_append_buffers) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
@@ -5317,6 +5319,31 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     assert(opti_flip_pacer_step_worker(&pacer) == 0);
     assert(pacer.vo_submit_ready == 1u && pacer.rt_append_need_bufs == 0u);
 
+    if (gta_missing_append_buffers) {
+        uint32_t i;
+        for (i = 0u; i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
+            if (pacer.vo_submit_va[i] != NULL) {
+                assert(pacer.ops.dmem_free != NULL);
+                pacer.ops.dmem_free(pacer.ops.ctx, pacer.vo_submit_phys[i],
+                                    pacer.vo_submit_va[i], pacer.vo_submit_bytes);
+                pacer.vo_submit_va[i] = NULL;
+                pacer.vo_submit_phys[i] = -1;
+                pacer.vo_submit_slot_lbl[i] = 0u;
+            }
+        }
+        pacer.vo_submit_bytes = 0u;
+        pacer.vo_submit_ready = 0u;
+        pacer.rt_append_state = 0u;
+        pacer.rt_append_active = 0u;
+        pacer.rt_append_probe_va = 0u;
+        pacer.rt_append_match_va = 0u;
+        pacer.rt_append_probes = 0u;
+        pacer.consec_small_dcb_rejects = 0u;
+        /* Drive the exact inline-to-append fallback with a larger selected
+         * block than the early small-DCB estimate. */
+        pacer.swap_fg_min_words = 0u;
+    }
+
     if (late_cursor == 1 || late_cursor == 5 || late_cursor == 6) {
         /* Base and Pro: a confirmed packet does not make the next missing head writable. */
         const unsigned calls = g_mock_vo.orig_calls;
@@ -5351,6 +5378,13 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     if (lazy_open) memset(&cb, 0, sizeof(cb));
     g_vrr_env.now_ns += UINT64_C(34000000);
     assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) != 0u);
+    if (gta_missing_append_buffers) {
+        assert(pacer.rt_append_need_bufs == 1u && !pacer.vo_submit_ready);
+        pacer.ops.dmem_alloc = fpo.dmem_alloc;
+        assert(opti_flip_pacer_step_worker(&pacer) >= 0);
+        assert(pacer.vo_submit_ready == 1u && pacer.rt_append_need_bufs == 0u);
+        goto cleanup_rt_append;
+    }
     if (lazy_open) {
         assert(pbz_lazy_opens == 2u);
         pbz_lazy_chunk = NULL;
@@ -6607,6 +6641,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(12);
     test_small_dcb_render_thread_ib1_append(13);
     test_small_dcb_render_thread_ib1_append(16);
+    test_small_dcb_render_thread_ib1_append(17);
     test_pbz_base_lsfg_large_empty_present();
     test_adaptive_fg();
     test_fp16_64bpp_swapchain_fail_closed_and_recovery();
