@@ -133,9 +133,16 @@ static OPTI_TEST_NOINLINE void test_multi_game_embedded_profiles_and_adapters(vo
     assert(prof.is_embedded == 1u);
     assert(prof.patch_count >= 10u);
 
-    /* GTA VI 01.003.001 was reported under a distinct title ID. */
+    /* GTA VI 01.003.001 has its own byte-verified Base PS5 budget profile. */
     assert(opti_profile_resolve_for_title("PPSA01547", NULL, &prof) == 0);
-    assert(strcmp(prof.id, "default") == 0 && prof.is_wildcard && !prof.patch_count);
+    assert(strcmp(prof.id, "gta-vi-01547") == 0);
+    assert(prof.is_wildcard == 0u);
+    assert(prof.is_embedded == 1u);
+    assert(strcmp(prof.min_game_version, "01.003.001") == 0);
+    assert(prof.patch_count == 10u);
+    assert(prof.patches[0].category == OPTI_PATCH_CAT_MEM_DIET);
+    assert(prof.patches[0].required_model == 1u);
+    assert(prof.patches[0].offset == UINT64_C(0x00c41dd8));
 
     /* Any other PS5 title cleanly falls back to universal wildcard default.ini (zero INI required) */
     assert(opti_profile_resolve_for_title("PPSA07783", NULL, &prof) == 0);
