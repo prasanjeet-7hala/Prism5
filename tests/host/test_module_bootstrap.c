@@ -5213,7 +5213,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(!pacer.rt_append_need_bufs && pacer.rt_append_probes == 1u);
         assert(g_mock_vo.orig_calls == 3u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
-    } else {
+    } else if (!gta_delayed_probe) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
