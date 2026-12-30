@@ -486,7 +486,7 @@ typedef struct OptiFlipPacer {
     uint8_t             rt_append_probes;         /* Bounded passthrough probe frames (max 4) */
     uint8_t             pbz_last_probe_late; /* Base fourth or Pro first probe used the native cursor. */
     uint8_t             pbz_reset_retry; /* One replacement for an invalidated final menu sample. */
-    uint8_t             _pad_rt_app;
+    volatile uint8_t    rt_append_pending_presents; /* Bounded GTA wait for a delayed SubmitDcb. */
     volatile uint32_t   pbz_probe_generation; /* swapchain owning the observed packet */
     volatile uint64_t   rt_append_probe_va;       /* Write VA observed in small present DCB during probe */
     volatile uint64_t   rt_append_match_va;       /* Opening CB-flush VA in current present DCB awaiting submit */

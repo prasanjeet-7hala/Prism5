@@ -5043,7 +5043,8 @@ static uint64_t mock_pbz_native_cursor(void *dcb, int32_t handle, int32_t idx,
 
 static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_cursor) {
     const int native_cursor_return = late_cursor == 14;
-    const int gta_delayed_probe = late_cursor == 15;
+    const int gta_delayed_probe = late_cursor == 15 || late_cursor == 16;
+    const int gta_recycled_append = late_cursor == 16;
     if (native_cursor_return) late_cursor = 0;
     if (gta_delayed_probe) late_cursor = 0;
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
@@ -5359,6 +5360,20 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     assert(pacer.diag_fg_fallback_used == 1u);
     assert(cb.up == &dcb_buf[8]); /* Only opening 8w CB-flush in small DCB; closing label is in appended IB1! */
 
+    if (gta_recycled_append) {
+        const uint32_t staged_label = pacer.last_fg_gpu_label;
+        /* Reusing this same allocation with its cursor reset invalidates the
+         * delayed marker and permits a fresh GTA probe. */
+        cb.up = &dcb_buf[0];
+        g_vrr_env.now_ns += UINT64_C(34000000);
+        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 4, 0) != 0u);
+        assert(pacer.rt_append_match_va == 0u && pacer.rt_append_state == 1u &&
+               pacer.rt_append_active == 1u && pacer.rt_append_probe_va == (uintptr_t)dcb_buf);
+        assert(pacer.rt_append_pending_presents == 0u);
+        assert(pacer.last_fg_gpu_label != staged_label);
+        goto cleanup_rt_append;
+    }
+
     if (reset_before_submit) {
         const uint32_t staged = pacer.last_fg_gpu_label;
         const uint32_t submitted = g_vrr_env.sub_count;
@@ -5378,6 +5393,22 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         goto cleanup_rt_append;
     }
 
+    if (gta_delayed_probe) {
+        static uint32_t queued_words[120];
+        OptiAgcCbHead queued = {queued_words, queued_words, queued_words + 120, queued_words + 120};
+        const uint64_t staged_match = pacer.rt_append_match_va;
+        const uint32_t native_calls = g_mock_vo.orig_calls;
+        /* A later SetFlip on another allocation must not cancel GTA's still
+         * queued staged append. SubmitDcb for the original DCB arrives after it. */
+        assert(staged_match == (uint64_t)(uintptr_t)&dcb_buf[0]);
+        g_vrr_env.now_ns += UINT64_C(34000000);
+        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &queued, 9, 1, 1, 4, 0) != 0u);
+        assert(g_mock_vo.orig_calls == native_calls + 1u);
+        assert(pacer.rt_append_state == 2u && pacer.rt_append_active == 1u &&
+               pacer.rt_append_match_va == staged_match &&
+               pacer.rt_append_pending_presents == 1u);
+    }
+
     /* Same-thread SubmitDcb appends the recorded FG block plus its closing 17w EOP+PFP barrier! */
     assert(((Submit6Fn)(uintptr_t)s16_got)((uint64_t)(uintptr_t)&sdesc, 0u, 0u, 0u, 0u, 0u) == 0);
     assert(g_rtapp_sub.calls == 2u);
@@ -5392,7 +5423,8 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(app_w[app_n - 8u]  == OPTI_PS5VK_WAIT_GEQUAL_PFP);
         assert(app_w[app_n - 5u]  == app_w[app_n - 12u]); /* WAIT ref_lo == RELEASE_MEM lbl */
     }
-    assert(pacer.rt_append_match_va == 0u && pacer.rt_append_active == 0u);
+    assert(pacer.rt_append_match_va == 0u && pacer.rt_append_active == 0u &&
+           pacer.rt_append_pending_presents == 0u);
 
     /* Worker presents generated + real_copy scanout buffers cleanly! */
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
@@ -6561,6 +6593,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(11);
     test_small_dcb_render_thread_ib1_append(12);
     test_small_dcb_render_thread_ib1_append(13);
+    test_small_dcb_render_thread_ib1_append(16);
     test_pbz_base_lsfg_large_empty_present();
     test_adaptive_fg();
     test_fp16_64bpp_swapchain_fail_closed_and_recovery();

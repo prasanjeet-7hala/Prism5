@@ -116,6 +116,7 @@ typedef int32_t (*OptiPacerReleaseDirectFn)(int64_t, size_t);
 #define OPTI_PACER_LABEL_TIMEOUT   UINT64_C(120000000) /* 120 ms ceiling */
 #define OPTI_PACER_BP_TIMEOUT      UINT64_C(20000000)  /* 20 ms hook back-pressure ceiling */
 #define OPTI_PACER_DRAIN_VBLANKS   120u
+#define OPTI_PACER_RT_APPEND_PENDING_MAX 4u
 
 static OptiFlipPacer *volatile g_active_pacer = NULL;
 static volatile uint32_t        g_rt_append_probe_miss_logs;
@@ -1582,21 +1583,22 @@ static void pacer_free_scanout_bufs(OptiFlipPacer *p) {
     }
 }
 
-static void pacer_cancel_unclaimed_rt_append(OptiFlipPacer *p) {
+static int pacer_cancel_unclaimed_rt_append(OptiFlipPacer *p) {
     uint64_t match_va;
     uint64_t ib_va;
     uint32_t i;
     if (!p) {
-        return;
+        return 0;
     }
     /* Atomically claim any staged-but-unsubmitted append before rolling back its label.
      * If match_va is already 0, SubmitDcb already claimed/submitted the IB1 (or nothing was staged)
      * so we must NEVER roll back a live GPU drain target. */
     match_va = __atomic_exchange_n(&p->rt_append_match_va, 0u, __ATOMIC_ACQ_REL);
     if (match_va == 0u) {
-        return;
+        return 0;
     }
     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->rt_append_pending_presents, 0u, __ATOMIC_RELEASE);
     ib_va = __atomic_load_n(&p->rt_append_ib_va, __ATOMIC_ACQUIRE);
     for (i = 0u; ib_va != 0u && i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
         if ((uint64_t)(uintptr_t)p->vo_submit_va[i] != ib_va) {
@@ -1620,6 +1622,23 @@ static void pacer_cancel_unclaimed_rt_append(OptiFlipPacer *p) {
         }
         break;
     }
+    return 1;
+}
+
+/* A GTA SetFlip may reuse a command-buffer allocation while its SubmitDcb is
+ * still queued. Only treat a staged marker as stale when the same allocation
+ * has visibly reset its write cursor to or before that marker. */
+static int pacer_rt_append_match_recycled(const OptiAgcCbHead *cb, uint64_t match_va) {
+    const uintptr_t base = cb ? (uintptr_t)cb->bottom : 0u;
+    const uintptr_t up   = cb ? (uintptr_t)cb->up : 0u;
+    const uintptr_t top  = cb ? (uintptr_t)cb->top : 0u;
+    const uintptr_t mark = (uintptr_t)match_va;
+    if (!base || !up || !top || !match_va ||
+        ((base | up | top | mark) & 3u) != 0u ||
+        base > up || up > top || top - base > (1u << 22)) {
+        return 0;
+    }
+    return base <= mark && mark < top && up <= mark;
 }
 
 static void pacer_reset_rt_append(OptiFlipPacer *p) {
@@ -1634,6 +1653,7 @@ static void pacer_reset_rt_append(OptiFlipPacer *p) {
     __atomic_store_n(&p->rt_append_ib_va, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->rt_append_ib_words, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->rt_append_pending_presents, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->pbz_reset_retry, 0u, __ATOMIC_RELEASE);
 }
@@ -5406,6 +5426,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 __atomic_store_n(&p->last_fg_gpu_label, lbl, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&p->rt_append_ib_va, (uint64_t)(uintptr_t)dst, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_ib_words, n + 17u, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->rt_append_pending_presents, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_match_va, (uint64_t)(uintptr_t)flush_pkt, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->diag_fg_fallback_used, 1u, __ATOMIC_RELEASE);
@@ -5747,6 +5768,29 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         st_app = 0u;
                     }
                 }
+                /* GTA can defer SubmitDcb beyond the next SetFlip. Keep a
+                 * staged append alive across a different allocation, but
+                 * retire it if this same allocation has reset before its
+                 * marker. */
+                if (gta_lsfg_x2 && st_app == 2u) {
+                    const uint64_t match = __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE);
+                    if (match != 0u) {
+                        const int recycled = pacer_rt_append_match_recycled(cb_chk, match);
+                        const uint8_t age = recycled
+                            ? 0u
+                            : __atomic_add_fetch(&p->rt_append_pending_presents, 1u,
+                                                 __ATOMIC_RELAXED);
+                        if ((recycled || age >= OPTI_PACER_RT_APPEND_PENDING_MAX) &&
+                            pacer_cancel_unclaimed_rt_append(p)) {
+                            __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELAXED);
+                            __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
+                            st_app = 0u;
+                        }
+                    }
+                }
                 /* A later present can reuse the same allocation with its cursor
                  * reset. A submit covering the old address no longer verifies
                  * that packet. Ignore unrelated allocations. */
@@ -5922,12 +5966,15 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
                     }
                     if (__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) != 0u) {
-                        /* Previous present DCB was never submitted via hooked SubmitDcb:
-                         * roll back only that unclaimed reservation and fail closed! */
-                        pacer_cancel_unclaimed_rt_append(p);
-                        __atomic_store_n(&p->rt_append_state, 3u, __ATOMIC_RELEASE);
-                        __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
-                        st_app = 3u;
+                        if (!gta_lsfg_x2) {
+                            /* Other titles require submit confirmation before
+                             * the next present; GTA is allowed to queue this
+                             * exact DCB after another SetFlip. */
+                            pacer_cancel_unclaimed_rt_append(p);
+                            __atomic_store_n(&p->rt_append_state, 3u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+                            st_app = 3u;
+                        }
                     } else {
                         use_rt_append = 1;
                         rt_room_words = room_u32;
@@ -7468,6 +7515,7 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
             if (__atomic_compare_exchange_n(&p->rt_append_match_va, &match_va, 0u, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->rt_append_pending_presents, 0u, __ATOMIC_RELEASE);
                 if (ib_va != 0u && ib_w > 0u) {
                     *append_va_out    = ib_va;
                     *append_words_out = ib_w;
