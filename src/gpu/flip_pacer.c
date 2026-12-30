@@ -3282,7 +3282,17 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 uint32_t       max_gen;
                 int            gen_cancelled = 0;
 
-                /* Never allow tearing HSYNC/immediate flip modes (2, 3, 6) during FG presentation */
+                /* GTA VI can request immediate mode (0), which bypasses the
+                 * vblank alignment needed for LSFG's real/generated pair.
+                 * On a verified 120 Hz output, present both through VSYNC.
+                 * Other titles keep their existing immediate-mode behavior. */
+                if (safe_flip_mode == 0 && p->cfg.gta_vi_base &&
+                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+                        (uint32_t)OPTI_FG_LSFG && pacer_verified_120(p)) {
+                    safe_flip_mode = 1; /* VSYNC */
+                    __atomic_fetch_add(&p->stat_flip_mode_clamps, 1u, __ATOMIC_RELAXED);
+                }
+                /* Never allow tearing HSYNC flip modes (2, 3, 6) during FG presentation. */
                 if (safe_flip_mode == 2 || safe_flip_mode == 3 || safe_flip_mode == 6) {
                     safe_flip_mode = 1; /* VSYNC */
                     __atomic_fetch_add(&p->stat_flip_mode_clamps, 1u, __ATOMIC_RELAXED);
