@@ -5783,7 +5783,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
                 }
                 if (append_x2_probe &&
-                    ((rcode == 4u && (st_app == 4u || st_app == 5u)) ||
+                    ((rcode == 4u && (st_app == 4u || (gta_lsfg_x2 && st_app == 5u))) ||
                      (can_append && st_app == 5u))) {
                     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
