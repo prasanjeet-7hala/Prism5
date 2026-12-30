@@ -107,7 +107,7 @@ static OPTI_TEST_NOINLINE void test_embedded_profiles_and_resolution(void) {
         "upscaler = fsr31_sharp\n"
         "rcas_sharpness = 0.55\n";
 
-    assert(opti_profile_embedded_count() == 2u);
+    assert(opti_profile_embedded_count() == 3u);
 
     /* Any non-profiled PS5 game falls back cleanly to embedded wildcard default.ini */
     assert(opti_profile_resolve_for_title("PPSA07783", "/nonexistent_dir_opti", &prof) == 0);
@@ -1257,8 +1257,8 @@ static OPTI_TEST_NOINLINE void test_embedded_profiles_integrity_and_wildcard_fal
     size_t seen_tid_n = 0u;
     size_t i, j, k;
 
-    /* Exactly 2 embedded profiles ship inside prism5.elf: PPSA38500.ini + default.ini */
-    assert(opti_profile_embedded_count() == 2u);
+    /* Exactly 3 embedded profiles ship: both GTA VI TitleIDs plus default.ini. */
+    assert(opti_profile_embedded_count() == 3u);
 
     /* Ensure every raw embedded INI parses cleanly with unique valid TitleIDs & zero rogue RVAs */
     for (i = 0u; i < opti_profile_embedded_count(); ++i) {

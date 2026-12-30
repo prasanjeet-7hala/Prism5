@@ -835,13 +835,14 @@ static OPTI_TEST_NOINLINE void test_headless_routes_and_security(void) {
             opti_http_response_free(&res);
         }
 
-        /* GET /api/profiles lists the 2 built-in embedded profiles (PPSA38500 + default) + custom upload */
+        /* GET /api/profiles lists both GTA VI TitleIDs, default, and the custom upload */
         memset(&req, 0, sizeof(req));
         snprintf(req.method, sizeof(req.method), "GET");
         snprintf(req.path, sizeof(req.path), "/api/profiles");
         opti_webui_handle_request(srv, &req, &res);
         ASSERT_EQ_INT(res.status, 200, "GET /api/profiles 200");
         ASSERT_TRUE(strstr(res.body, "PPSA99999") != NULL, "custom profile listed");
+        ASSERT_TRUE(strstr(res.body, "PPSA01547") != NULL, "embedded GTA VI Base listed");
         ASSERT_TRUE(strstr(res.body, "PPSA38500") != NULL, "embedded GTA VI listed");
         ASSERT_TRUE(strstr(res.body, "\"id\":\"default\"") != NULL, "embedded default wildcard listed");
         ASSERT_TRUE(strstr(res.body, "\"id\":\"PPSA07783\"") == NULL, "removed PPSA07783 template not listed");
