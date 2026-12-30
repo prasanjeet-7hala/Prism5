@@ -5043,7 +5043,9 @@ static uint64_t mock_pbz_native_cursor(void *dcb, int32_t handle, int32_t idx,
 
 static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_cursor) {
     const int native_cursor_return = late_cursor == 14;
+    const int gta_delayed_probe = late_cursor == 15;
     if (native_cursor_return) late_cursor = 0;
+    if (gta_delayed_probe) late_cursor = 0;
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
     if (lazy_open) late_cursor = late_cursor == 9 ? 1 : 6;
     const int reset_before_submit = late_cursor == 7 || late_cursor == 8;
@@ -5088,6 +5090,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     fpc.orig_flip_va          = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
     fpc.gpu_label_va          = (uint64_t)(uintptr_t)&g_vrr_env.gpu_label;
     fpc.flip_is_agc_dcb       = 1u;
+    fpc.gta_vi_base           = gta_delayed_probe ? 1u : 0u;
     fpc.hdmi_120hz_boot_state = 0u;
     fpc.mem_budget_bytes      = UINT64_C(256) << 20;
 
@@ -5115,13 +5118,31 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
     assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
 
-    opti_flip_pacer_begin_swap_fg_update(&pacer);
-    for (i = 0u; i < 2u; ++i) {
-        opti_flip_pacer_set_swap_fg_slot_real(&pacer, i, 0u, (int32_t)(i ^ 1u), 10, -1, 11, blk_words, body_words);
-        opti_flip_pacer_set_swap_fg_slot_real(&pacer, i, 1u, (int32_t)(i ^ 1u), 12, -1, 13, blk_words, body_words);
-        opti_flip_pacer_set_swap_fg_slot_real(&pacer, i, 2u, (int32_t)(i ^ 1u), 14, -1, 15, blk_words, body_words);
+    if (gta_delayed_probe) {
+        assert(opti_flip_pacer_begin_lsfg_update(&pacer) == 1);
+    } else {
+        assert(opti_flip_pacer_begin_swap_fg_update(&pacer) == 1);
     }
-    opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen, (uint32_t)OPTI_FG_FSR3,
+    for (i = 0u; i < 2u; ++i) {
+        if (gta_delayed_probe) {
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(&pacer, i, 0u, (int32_t)(i ^ 1u),
+                                                            10, -1, 11, blk_words, body_words, 1u, 1u));
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(&pacer, i, 1u, (int32_t)(i ^ 1u),
+                                                            12, -1, 13, blk_words, body_words, 1u, 1u));
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(&pacer, i, 2u, (int32_t)(i ^ 1u),
+                                                            14, -1, 15, blk_words, body_words, 1u, 1u));
+        } else {
+            opti_flip_pacer_set_swap_fg_slot_real(&pacer, i, 0u, (int32_t)(i ^ 1u),
+                                                  10, -1, 11, blk_words, body_words);
+            opti_flip_pacer_set_swap_fg_slot_real(&pacer, i, 1u, (int32_t)(i ^ 1u),
+                                                  12, -1, 13, blk_words, body_words);
+            opti_flip_pacer_set_swap_fg_slot_real(&pacer, i, 2u, (int32_t)(i ^ 1u),
+                                                  14, -1, 15, blk_words, body_words);
+        }
+    }
+    opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen,
+                                          gta_delayed_probe ? (uint32_t)OPTI_FG_LSFG
+                                                            : (uint32_t)OPTI_FG_FSR3,
                                           (uint32_t)OPTI_FG_MULT_X2, 0x5555u, NULL, NULL, 1u);
     __atomic_store_n(&pacer.refresh_measured, 1u, __ATOMIC_RELEASE);
 
@@ -5272,6 +5293,16 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         if (native_cursor_return) {
             pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
             assert(pacer.rt_append_probe_va == (uint64_t)(uintptr_t)(dcb_buf + 4));
+        }
+        if (gta_delayed_probe) {
+            static uint32_t delayed_buf[120];
+            OptiAgcCbHead delayed = {delayed_buf, delayed_buf + 120, delayed_buf, delayed_buf + 120};
+            const uint64_t original_probe = (uint64_t)(uintptr_t)dcb_buf;
+            /* GTA may not submit the first SetFlip DCB until a later present.
+             * A different live allocation must not replace that exact probe. */
+            assert(opti_flip_pacer_on_agc_set_flip(&pacer, &delayed, 9, 0, 1, 2, 0) != 0u);
+            assert(pacer.rt_append_state == 1u && pacer.rt_append_active == 1u);
+            assert(pacer.rt_append_probe_va == original_probe && pacer.rt_append_probes == 2u);
         }
     }
     sdesc.words      = dcb_buf;
@@ -6512,6 +6543,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(0);
     /* Verify that an in-range native SetFlip packet refines the pre-call cursor. */
     test_small_dcb_render_thread_ib1_append(14);
+    test_small_dcb_render_thread_ib1_append(15);
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);
