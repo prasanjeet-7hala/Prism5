@@ -6841,6 +6841,7 @@ static char           g_probe_last_diag[128];
 static volatile uint64_t  g_probe_fg_append_cb_va   = 0u;
 static volatile uintptr_t g_probe_fg_append_user_va = 0u;
 static volatile uintptr_t g_probe_fg_append_flag_va = 0u;
+static volatile uint32_t  g_probe_fg_append_diag_count;
 
 void opti_adapter_probe_set_fg_append(OptiFgSubmitAppendFn    cb,
                                       void                   *user,
@@ -10519,15 +10520,33 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
         if (orig_fn && opti_probe_fg_append_is_active(&app_cb, &app_user)) {
             uint64_t dcb_va = 0u;
             uint32_t dcb_wc = 0u;
+            int      extract_ok = 0;
+            int      match_rc   = 0;
             opti_mem_vma_epoch_begin();
             if (opti_probe_extract_single_dcb_fast(a0, a1, a2, &app_lay, &app_is_b, &dcb_va, &dcb_wc)) {
-                if (opti_probe_fg_append_match_chain(dcb_va, dcb_wc, app_cb, app_user,
-                                                     &app_va, &app_wc) == 1 &&
+                extract_ok = 1;
+                match_rc = opti_probe_fg_append_match_chain(dcb_va, dcb_wc, app_cb, app_user,
+                                                            &app_va, &app_wc);
+                if (match_rc == 1 &&
                     app_va != 0u && app_wc > 0u) {
                     do_append = 1;
                 }
             }
             opti_mem_vma_epoch_end();
+            {
+                const uint32_t diag_i = __atomic_fetch_add(&g_probe_fg_append_diag_count, 1u,
+                                                            __ATOMIC_RELAXED);
+                if (diag_i < 8u) {
+                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "autodetect",
+                                   "fg_append_probe: n=%u ext=%u rc=%d lay=%u len_bytes=%u va=0x%llx wc=%u out=0x%llx/%u append=%u a0=0x%llx a1=0x%llx a2=0x%llx",
+                                   (unsigned)(diag_i + 1u), (unsigned)extract_ok, match_rc,
+                                   (unsigned)app_lay, (unsigned)app_is_b,
+                                   (unsigned long long)dcb_va, (unsigned)dcb_wc,
+                                   (unsigned long long)app_va, (unsigned)app_wc, (unsigned)do_append,
+                                   (unsigned long long)a0, (unsigned long long)a1,
+                                   (unsigned long long)a2);
+                }
+            }
         }
     }
 
