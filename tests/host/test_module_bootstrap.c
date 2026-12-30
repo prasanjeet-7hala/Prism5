@@ -5046,9 +5046,13 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     const int gta_delayed_probe = late_cursor == 15 || late_cursor == 16;
     const int gta_recycled_append = late_cursor == 16;
     const int gta_missing_append_buffers = late_cursor == 17;
-    const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers;
+    const int gta_unverified_inline_append = late_cursor == 18;
+    const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers ||
+                              gta_unverified_inline_append;
     if (native_cursor_return) late_cursor = 0;
-    if (gta_delayed_probe || gta_missing_append_buffers) late_cursor = 0;
+    if (gta_delayed_probe || gta_missing_append_buffers || gta_unverified_inline_append) {
+        late_cursor = 0;
+    }
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
     if (lazy_open) late_cursor = late_cursor == 9 ? 1 : 6;
     const int reset_before_submit = late_cursor == 7 || late_cursor == 8;
@@ -5216,7 +5220,8 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(!pacer.rt_append_need_bufs && pacer.rt_append_probes == 1u);
         assert(g_mock_vo.orig_calls == 3u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
-    } else if (!gta_delayed_probe && !gta_missing_append_buffers) {
+    } else if (!gta_delayed_probe && !gta_missing_append_buffers &&
+               !gta_unverified_inline_append) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
@@ -5343,6 +5348,19 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
          * block than the early small-DCB estimate. */
         pacer.swap_fg_min_words = 0u;
     }
+    if (gta_unverified_inline_append) {
+        /* An inline-size rejection can reach the direct staging fallback
+         * before SubmitDcb has verified this game's append route. Keep the
+         * staging ring ready so the test catches an unsafe unverified append,
+         * rather than the separate lazy-allocation case above. */
+        pacer.rt_append_state = 0u;
+        pacer.rt_append_active = 0u;
+        pacer.rt_append_probe_va = 0u;
+        pacer.rt_append_match_va = 0u;
+        pacer.rt_append_probes = 0u;
+        pacer.consec_small_dcb_rejects = 0u;
+        pacer.swap_fg_min_words = 0u;
+    }
 
     if (late_cursor == 1 || late_cursor == 5 || late_cursor == 6) {
         /* Base and Pro: a confirmed packet does not make the next missing head writable. */
@@ -5378,6 +5396,12 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     if (lazy_open) memset(&cb, 0, sizeof(cb));
     g_vrr_env.now_ns += UINT64_C(34000000);
     assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) != 0u);
+    if (gta_unverified_inline_append) {
+        assert(pacer.vo_submit_ready == 1u && pacer.rt_append_state == 0u);
+        assert(pacer.rt_append_match_va == 0u && !pacer.rt_append_active);
+        assert(pacer.stat_flip_fg_injected == 0u);
+        goto cleanup_rt_append;
+    }
     if (gta_missing_append_buffers) {
         assert(pacer.rt_append_need_bufs == 1u && !pacer.vo_submit_ready);
         assert(opti_flip_pacer_step_worker(&pacer) >= 0);
@@ -6641,6 +6665,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(13);
     test_small_dcb_render_thread_ib1_append(16);
     test_small_dcb_render_thread_ib1_append(17);
+    test_small_dcb_render_thread_ib1_append(18);
     test_pbz_base_lsfg_large_empty_present();
     test_adaptive_fg();
     test_fp16_64bpp_swapchain_fail_closed_and_recovery();

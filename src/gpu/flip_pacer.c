@@ -5199,6 +5199,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                                           int32_t        handle,
                                           int32_t        buf_idx,
                                           uint32_t       room_words,
+                                          int            append_verified,
                                           uint64_t       in_flight,
                                           uint64_t       cur_done,
                                           uint64_t       next_seq,
@@ -5254,6 +5255,14 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
             !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&p->rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
         }
+        return 0;
+    }
+
+    /* Inline rejection may request the off-thread staging ring before the
+     * render-thread SubmitDcb probe has confirmed that this title's packets
+     * pass through our append hook. Keep that allocation warm, but never
+     * publish an IB marker until the exact append path is verified. */
+    if (!append_verified) {
         return 0;
     }
 
@@ -6238,7 +6247,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const uint64_t gpu_in_flight = (pub >= gpu_done) ? (pub - gpu_done) : 0u;
             if (next_seq > 1u && !menu_bypass && !was_bypassed) {
                 if (use_rt_append) {
-                    inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words,
+                    inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words, 1,
                                                             gpu_in_flight, cur_done, next_seq, lbl,
                                                             &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count);
                 } else {
@@ -6253,9 +6262,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
                             (uint32_t)OPTI_FG_LSFG &&
                         __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) == 0u) {
+                        const int append_verified =
+                            __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 2u;
                         inj_rc = pacer_try_stage_swap_fg_append(
-                            p, flush, handle, buf_idx, inline_fail_room, gpu_in_flight, cur_done,
-                            next_seq, lbl, &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count);
+                            p, flush, handle, buf_idx, inline_fail_room, append_verified,
+                            gpu_in_flight, cur_done, next_seq, lbl, &lsfg_gen,
+                            &gbuf, &gbuf2, &rbuf, &gen_count);
                         if (inj_rc == 3) {
                             __atomic_fetch_add(&p->stat_lsfg_hook_inline_recovered, 1u,
                                                __ATOMIC_RELAXED);
