@@ -1245,6 +1245,7 @@ static OPTI_TEST_NOINLINE void test_embedded_profiles_integrity_and_wildcard_fal
         uint32_t    expected_pref;
         uint8_t     expected_wildcard;
     } k_cases[] = {
+        {"PPSA01547", "gta-vi-01547", "RAGE9", OPTI_ADAPTER_PSSR,    0u},
         {"PPSA38500", "gta-vi",  "RAGE9", OPTI_ADAPTER_PROFILE, 0u},
         {"PPSA07783", "default", "Auto",  OPTI_ADAPTER_PSSR,    1u},
         {"PPSA34579", "default", "Auto",  OPTI_ADAPTER_PSSR,    1u},
@@ -1293,10 +1294,16 @@ static OPTI_TEST_NOINLINE void test_embedded_profiles_integrity_and_wildcard_fal
             snprintf(seen_tids[seen_tid_n++], 16u, "%s", tid);
         }
 
-        /* Only verified profile-vtable title (gta-vi) carries vtable_hook RVAs & byte patches */
+        /* The PPSA38500 profile carries the verified vtable hook. PPSA01547
+         * has only its ten byte-checked Base memory-budget patches. */
         if (strcmp(p.id, "gta-vi") == 0) {
             assert(p.vtable_hook.enabled == 1u);
             assert(p.patch_count >= 10u);
+        } else if (strcmp(p.id, "gta-vi-01547") == 0) {
+            assert(strcmp(p.engine, "RAGE9") == 0);
+            assert(p.title_id_count == 1u && strcmp(p.title_ids[0], "PPSA01547") == 0);
+            assert(p.vtable_hook.enabled == 0u);
+            assert(p.patch_count == 10u);
         } else {
             assert(strcmp(p.id, "default") == 0);
             assert(p.is_wildcard == 1u);
