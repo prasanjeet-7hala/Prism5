@@ -118,6 +118,7 @@ typedef int32_t (*OptiPacerReleaseDirectFn)(int64_t, size_t);
 #define OPTI_PACER_DRAIN_VBLANKS   120u
 
 static OptiFlipPacer *volatile g_active_pacer = NULL;
+static volatile uint32_t        g_rt_append_probe_miss_logs;
 
 /* =========================================================================
  * Lock-Free Detail String Seqlock
@@ -7325,6 +7326,20 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
             __atomic_store_n(&p->rt_append_state, 2u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
             return -1;
+        }
+        {
+            const uint32_t diag_i = __atomic_fetch_add(&g_rt_append_probe_miss_logs, 1u,
+                                                        __ATOMIC_RELAXED);
+            if (diag_i < 8u) {
+                opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                               "rt_append_miss: n=%u probe=0x%llx dcb=0x%llx end=0x%llx wc=%u probes=%u",
+                               (unsigned)(diag_i + 1u),
+                               (unsigned long long)probe_va,
+                               (unsigned long long)dcb_va,
+                               (unsigned long long)dcb_end,
+                               (unsigned)dcb_words,
+                               (unsigned)__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED));
+            }
         }
         return 0;
     }
