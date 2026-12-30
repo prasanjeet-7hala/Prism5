@@ -9758,151 +9758,114 @@ static int opti_probe_fg_append_is_active(OptiFgSubmitAppendFn *cb_out, void **u
     return 1;
 }
 
-static int opti_probe_fg_append_match_chain(uint64_t              va,
-                                            uint32_t              wc,
-                                            OptiFgSubmitAppendFn  app_cb,
-                                            void                 *app_user,
-                                            uint64_t             *app_va_out,
-                                            uint32_t             *app_wc_out) {
-    uint64_t seen[16];
-    uint32_t seen_n      = 0u;
-    uint32_t total_words = 0u;
-    uint32_t hops;
-    int      r;
+static int opti_probe_fg_append_match_tree(uint64_t              va,
+                                           uint32_t              wc,
+                                           OptiFgSubmitAppendFn  app_cb,
+                                           void                 *app_user,
+                                           uint64_t             *app_va_out,
+                                           uint32_t             *app_wc_out) {
+    struct OptiProbeFgIb {
+        uint64_t va;
+        uint32_t wc;
+    } pending[16];
+    uint32_t pending_n    = 1u;
+    uint32_t pending_i    = 0u;
+    uint32_t total_words  = 0u;
 
     if (!app_cb || va == 0u || (va & 3u) != 0u || wc == 0u || wc > (1u << 20)) {
         return 0;
     }
-    /* Fast path: check chunk 0 first (zero PM4 walk for unchained present DCBs!) */
-    r = app_cb(app_user, va, wc, app_va_out, app_wc_out);
-    if (r != 0) {
-        return (r > 0) ? 1 : -1;
-    }
+    pending[0].va = va;
+    pending[0].wc = wc;
 
-    /* Bounded read-only IB1 CHAIN matcher (<=16 hops, O(1) tail probe + <=65536w fallback walk) */
-    seen[seen_n++] = va;
-    for (hops = 0u; hops < 16u; ++hops) {
-        uint64_t next_va = 0u;
-        uint32_t next_wc = 0u;
-        uint32_t s;
+    /* Inspect a bounded execution tree. A regular IB call returns to its parent;
+     * a CHAIN IB transfers control and ends the parent command stream. */
+    while (pending_i < pending_n && total_words < 65536u) {
+        const uint64_t node_va = pending[pending_i].va;
+        const uint32_t node_wc = pending[pending_i].wc;
+        uint32_t       scan_wc;
+        uint32_t       safe_wc;
+        uint32_t       i = 0u;
+        size_t         span_b;
+        const uint32_t *words;
+        int            r;
 
-        /* O(1) tail-CHAIN fast probe: Sony AGC places PKT3_INDIRECT_BUFFER(CHAIN) at the chunk
-         * tail (optionally padded with Type-2 or 1-dword Type-3 NOPs). Handles >=64 KiB chunks
-         * across all 16 hops in <=32 WC reads! */
-        if (wc >= 4u) {
-            const uint32_t tail_n   = (wc > 32u) ? 32u : wc;
-            const uint32_t tail_off = wc - tail_n;
-            const uint64_t tail_va  = va + (uint64_t)tail_off * sizeof(uint32_t);
-            const size_t   tail_req = (size_t)tail_n * sizeof(uint32_t);
-            if (tail_va >= va && opti_mem_readable_span(tail_va, tail_req) >= tail_req) {
-                const uint32_t *tail = (const uint32_t *)(uintptr_t)tail_va;
-                uint32_t        end  = tail_n;
-                while (end > 0u &&
-                       ((tail[end - 1u] >> 30) == 2u ||
-                        (tail[end - 1u] & ~2u) == 0xFFFF1000u)) {
-                    end--;
-                }
-                if (end >= 4u) {
-                    const uint32_t k   = end - 4u;
-                    const uint32_t hdr = tail[k];
-                    if (((hdr & ~2u) == 0xC0023F00u || (hdr & ~2u) == 0xC0023300u) &&
-                        (tail[k + 1u] & 3u) == 0u &&
-                        (tail[k + 2u] & 0xFFFF0000u) == 0u &&
-                        (((tail[k + 3u] >> 20) & 1u) != 0u)) {
-                        const uint64_t cand_va =
-                            ((uint64_t)(tail[k + 2u] & 0xFFFFu) << 32) |
-                            (uint64_t)(tail[k + 1u] & ~3u);
-                        const uint32_t cand_wc = tail[k + 3u] & 0xFFFFFu;
-                        if (cand_va != 0u && cand_wc > 0u && cand_wc <= (1u << 20) &&
-                            opti_mem_is_plausible_addr(cand_va) &&
-                            opti_mem_readable_span(cand_va, 4u * sizeof(uint32_t)) >= 4u * sizeof(uint32_t)) {
-                            next_va = cand_va;
-                            next_wc = cand_wc;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Fallback bounded forward PM4 walk when CHAIN is followed by >28 trailing NOPs */
-        if (next_va == 0u && total_words < 65536u) {
-            const uint32_t  rem     = 65536u - total_words;
-            uint32_t        scan_wc = (wc > rem) ? rem : wc;
-            size_t          span_b;
-            uint32_t        safe_wc;
-            const uint32_t *words;
-            uint32_t        i = 0u;
-            if (scan_wc > 32768u) {
-                scan_wc = 32768u;
-            }
-            span_b  = opti_mem_readable_span(va, (size_t)scan_wc * sizeof(uint32_t));
-            safe_wc = (uint32_t)(span_b / sizeof(uint32_t));
-            if (safe_wc < 4u) {
-                break;
-            }
-            words = (const uint32_t *)(uintptr_t)va;
-            while (i < safe_wc) {
-                const uint32_t hdr  = words[i];
-                const uint32_t type = hdr >> 30;
-                if (type == 2u) {
-                    i++;
-                    continue;
-                }
-                if (type == 3u) {
-                    const uint32_t op   = (hdr >> 8) & 0xFFu;
-                    const uint32_t size = ((hdr >> 16) & 0x3FFFu) + 2u;
-                    if ((hdr & ~2u) == 0xFFFF1000u) {
-                        i++;
-                        continue;
-                    }
-                    if (size > safe_wc - i) {
-                        break;
-                    }
-                    if ((op == OPTI_PM4_OP_INDIRECT_BUF0 || op == OPTI_PM4_OP_INDIRECT_BUF1) &&
-                        size >= 4u && (((words[i + 3u] >> 20) & 1u) != 0u)) {
-                        next_va = ((uint64_t)(words[i + 2u] & 0xFFFFu) << 32) |
-                                  (uint64_t)(words[i + 1u] & ~3u);
-                        next_wc = words[i + 3u] & 0xFFFFFu;
-                        break;
-                    }
-                    i += size;
-                    continue;
-                }
-                if (type == 0u) {
-                    const uint32_t size = ((hdr >> 16) & 0x3FFFu) + 2u;
-                    if (size > safe_wc - i) {
-                        break;
-                    }
-                    i += size;
-                } else {
-                    break;
-                }
-            }
-            total_words += i;
-        }
-
-        if (next_va == 0u || (next_va & 3u) != 0u || next_wc == 0u ||
-            next_wc > (1u << 20) || !opti_mem_is_plausible_addr(next_va)) {
-            break;
-        }
-        for (s = 0u; s < seen_n; ++s) {
-            if (seen[s] == next_va) {
-                next_va = 0u;
-                break;
-            }
-        }
-        if (next_va == 0u) {
-            break;
-        }
-        if (seen_n < 16u) {
-            seen[seen_n++] = next_va;
-        }
-        r = app_cb(app_user, next_va, next_wc, app_va_out, app_wc_out);
+        pending_i++;
+        r = app_cb(app_user, node_va, node_wc, app_va_out, app_wc_out);
         if (r != 0) {
             return (r > 0) ? 1 : -1;
         }
-        va = next_va;
-        wc = next_wc;
+
+        scan_wc = node_wc;
+        if (scan_wc > 32768u) scan_wc = 32768u;
+        if (scan_wc > 65536u - total_words) scan_wc = 65536u - total_words;
+        span_b  = opti_mem_readable_span(node_va, (size_t)scan_wc * sizeof(uint32_t));
+        safe_wc = (uint32_t)(span_b / sizeof(uint32_t));
+        if (safe_wc > scan_wc) safe_wc = scan_wc;
+        if (safe_wc < 4u) {
+            total_words += safe_wc;
+            continue;
+        }
+
+        words = (const uint32_t *)(uintptr_t)node_va;
+        while (i < safe_wc && total_words + i < 65536u) {
+            const uint32_t hdr  = words[i];
+            const uint32_t type = hdr >> 30;
+            uint32_t       size;
+
+            if (type == 2u) {
+                i++;
+                continue;
+            }
+            if (type != 0u && type != 3u) {
+                break;
+            }
+            size = ((hdr >> 16) & 0x3FFFu) + 2u;
+            if (type == 3u && (hdr & ~2u) == 0xFFFF1000u) {
+                i++;
+                continue;
+            }
+            if (size > safe_wc - i) {
+                break;
+            }
+            if (type == 3u &&
+                (((hdr >> 8) & 0xFFu) == OPTI_PM4_OP_INDIRECT_BUF0 ||
+                 ((hdr >> 8) & 0xFFu) == OPTI_PM4_OP_INDIRECT_BUF1) && size >= 4u) {
+                const uint32_t control = words[i + 3u];
+                const uint64_t child_va = ((uint64_t)(words[i + 2u] & 0xFFFFu) << 32) |
+                                          (uint64_t)(words[i + 1u] & ~3u);
+                const uint32_t child_wc = control & 0xFFFFFu;
+                uint32_t       seen;
+                int            duplicate = 0;
+
+                if ((words[i + 1u] & 3u) == 0u &&
+                    (words[i + 2u] & 0xFFFF0000u) == 0u &&
+                    child_va != 0u && (child_va & 3u) == 0u && child_wc != 0u &&
+                    child_wc <= (1u << 20) && opti_mem_is_plausible_addr(child_va) &&
+                    opti_mem_readable_span(child_va, 4u * sizeof(uint32_t)) >=
+                        4u * sizeof(uint32_t)) {
+                    for (seen = 0u; seen < pending_n; ++seen) {
+                        if (pending[seen].va == child_va) {
+                            duplicate = 1;
+                            break;
+                        }
+                    }
+                    if (!duplicate && pending_n < 16u) {
+                        pending[pending_n].va = child_va;
+                        pending[pending_n].wc = child_wc;
+                        pending_n++;
+                    }
+                }
+                i += size;
+                if (((control >> 20) & 1u) != 0u) {
+                    /* Commands after a CHAIN packet in this buffer do not execute. */
+                    break;
+                }
+                continue;
+            }
+            i += size;
+        }
+        total_words += i;
     }
     return 0;
 }
@@ -10451,7 +10414,7 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
             memcpy(&wp, (const void *)(uintptr_t)(ptrs_va + (uint64_t)di * sizeof(uint64_t)), sizeof(wp));
             memcpy(&sz, (const void *)(uintptr_t)(sizes_va + (uint64_t)di * sizeof(uint32_t)), sizeof(sz));
             wc = is_bytes ? (sz >> 2) : sz;
-            m  = opti_probe_fg_append_match_chain(wp, wc, app_cb, app_user, app_va_out, app_wc_out);
+            m  = opti_probe_fg_append_match_tree(wp, wc, app_cb, app_user, app_va_out, app_wc_out);
             if (m == 1) {
                 *lay_out       = lay;
                 *is_bytes_out  = is_bytes;
@@ -10476,7 +10439,7 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
             int            m;
             memcpy(&wp, (const void *)(uintptr_t)ea, sizeof(wp));
             memcpy(&wc, (const void *)(uintptr_t)(ea + 8u), sizeof(wc));
-            m = opti_probe_fg_append_match_chain(wp, wc, app_cb, app_user, app_va_out, app_wc_out);
+            m = opti_probe_fg_append_match_tree(wp, wc, app_cb, app_user, app_va_out, app_wc_out);
             if (m == 1) {
                 *lay_out       = lay;
                 *is_bytes_out  = 0u;
@@ -10545,8 +10508,8 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
             opti_mem_vma_epoch_begin();
             if (opti_probe_extract_single_dcb_fast(a0, a1, a2, &app_lay, &app_is_b, &dcb_va, &dcb_wc)) {
                 extract_ok = 1;
-                match_rc = opti_probe_fg_append_match_chain(dcb_va, dcb_wc, app_cb, app_user,
-                                                            &app_va, &app_wc);
+                match_rc = opti_probe_fg_append_match_tree(dcb_va, dcb_wc, app_cb, app_user,
+                                                           &app_va, &app_wc);
                 if (match_rc == 1 &&
                     app_va != 0u && app_wc > 0u) {
                     do_append = 1;
@@ -10648,8 +10611,8 @@ static int64_t opti_probe_submit_command_buffer_hook(uint64_t a0, uint64_t a1,
             opti_mem_readable_span(a1, sizeof(desc)) >= sizeof(desc)) {
             memcpy(&desc, (const void *)(uintptr_t)a1, sizeof(desc));
             if (desc.words && desc.word_count == dcb_wc &&
-                opti_probe_fg_append_match_chain((uint64_t)(uintptr_t)desc.words, dcb_wc,
-                                                 app_cb, app_user, &app_va, &app_wc) == 1 &&
+                opti_probe_fg_append_match_tree((uint64_t)(uintptr_t)desc.words, dcb_wc,
+                                                app_cb, app_user, &app_va, &app_wc) == 1 &&
                 app_va != 0u && app_wc > 0u) {
                 do_append = 1;
             }

@@ -5555,6 +5555,66 @@ cleanup_rt_append:
     assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
 }
 
+/* GTA can submit a short DCB that calls the command buffer containing SetFlip.
+ * The SetFlip cursor is not inside that root DCB, so matching only its direct
+ * address or CHAIN continuation leaves the append route permanently unverified. */
+static void test_fg_append_match_nonchain_nested_ib(void) {
+    typedef int64_t (*Submit6Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    static OptiFlipPacer pacer;
+    static uint32_t root[8];
+    static uint32_t child[8];
+    OptiAdapterContext actx;
+    OptiConfig acfg;
+    OptiAgcSubmitDesc desc;
+    uint64_t s16_got = (uint64_t)(uintptr_t)mock_rtapp_submit_dcb_s16;
+
+    memset(&pacer, 0, sizeof(pacer));
+    memset(root, 0, sizeof(root));
+    memset(child, 0, sizeof(child));
+    memset(&g_rtapp_sub, 0, sizeof(g_rtapp_sub));
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(root) / sizeof(root[0])); ++i) {
+        root[i] = OPTI_PM4_NOP1;
+    }
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(child) / sizeof(child[0])); ++i) {
+        child[i] = OPTI_PM4_NOP1;
+    }
+
+    /* PKT3_INDIRECT_BUFFER1 with CHAIN clear: return to the parent after child. */
+    root[0] = 0xC0023F00u;
+    root[1] = (uint32_t)((uintptr_t)child & UINT32_C(0xFFFFFFFC));
+    root[2] = (uint32_t)(((uint64_t)(uintptr_t)child >> 32) & UINT64_C(0xFFFF));
+    root[3] = (uint32_t)(sizeof(child) / sizeof(child[0]));
+    pacer.rt_append_state = 1u;
+    pacer.rt_append_active = 1u;
+    pacer.rt_append_probe_va = (uint64_t)(uintptr_t)child;
+
+    opti_adapter_reset_registry();
+    opti_adapter_register_builtins();
+    opti_probe_reset_live_capture();
+    opti_config_init_defaults(&acfg);
+    acfg.upscaler = (uint32_t)OPTI_UPSCALER_OFF;
+    memset(&actx, 0, sizeof(actx));
+    actx.title_id = "PPSA03974";
+    actx.console_model = (uint32_t)OPTI_CONSOLE_BASE;
+    actx.config = &acfg;
+    actx.agc_submit_dcb_got_va = (uint64_t)(uintptr_t)&s16_got;
+    assert(opti_adapter_install_active(&actx) == 0);
+    opti_adapter_probe_set_fg_append(opti_flip_pacer_on_submit_dcb_rt, &pacer,
+                                     &pacer.rt_append_active);
+
+    desc.words = root;
+    desc.word_count = (uint32_t)(sizeof(root) / sizeof(root[0]));
+    desc._pad = 0u;
+    assert(((Submit6Fn)(uintptr_t)s16_got)((uint64_t)(uintptr_t)&desc,
+                                          0u, 0u, 0u, 0u, 0u) == 0);
+    assert(g_rtapp_sub.calls == 1u);
+    assert(pacer.rt_append_state == 2u && pacer.rt_append_need_bufs == 1u &&
+           pacer.rt_append_active == 0u);
+
+    opti_adapter_probe_set_fg_append(NULL, NULL, NULL);
+    opti_adapter_uninstall_active(&actx);
+}
+
 /* PBZ Base report: LSFG x2 has a 21,971-word block and an empty AGC head.
  * The native lazy-open probe must reach the verified same-thread append path,
  * whose staging slot is larger than the old 64 KiB FSR-only allocation. */
@@ -6666,6 +6726,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(16);
     test_small_dcb_render_thread_ib1_append(17);
     test_small_dcb_render_thread_ib1_append(18);
+    test_fg_append_match_nonchain_nested_ib();
     test_pbz_base_lsfg_large_empty_present();
     test_adaptive_fg();
     test_fp16_64bpp_swapchain_fail_closed_and_recovery();
