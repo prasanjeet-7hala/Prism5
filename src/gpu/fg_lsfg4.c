@@ -23,8 +23,8 @@
 #include <string.h>
 
 /* Only packs listed here are accepted. These are the verified 3840x2160
- * reference packs at flow scales 50% and 33%. No other pack/hash is trusted
- * implicitly; Flow Scale is intentionally not exposed as a UI knob. */
+ * packs at flow scales 50% and 33%, including the user's current 33% pack.
+ * No other pack/hash is trusted implicitly; Flow Scale lives in the graph. */
 static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
     {
         0x7cu, 0x1cu, 0xb4u, 0x6eu, 0xcbu, 0xb1u, 0x2cu, 0x69u,
@@ -36,6 +36,12 @@ static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
         0x22u, 0x08u, 0xc5u, 0x28u, 0xf2u, 0xa3u, 0xacu, 0x5au,
         0xb8u, 0xf5u, 0x7bu, 0xf0u, 0xb6u, 0xd6u, 0x09u, 0xa6u,
         0x45u, 0xf1u, 0x2du, 0xdcu, 0xd3u, 0xd4u, 0x58u, 0x56u,
+        0x0au, 0x2au, 0x09u, 0x8eu, 0xa6u, 0x94u, 0x60u, 0x3du
+    },
+    {
+        0x22u, 0x08u, 0xc5u, 0x28u, 0xf2u, 0xa3u, 0xacu, 0x5au,
+        0xb8u, 0xf5u, 0x7bu, 0xf0u, 0xb6u, 0xd6u, 0x09u, 0xa6u,
+        0x45u, 0xf1u, 0x2du, 0xddu, 0xc3u, 0xd4u, 0x58u, 0x56u,
         0x0au, 0x2au, 0x09u, 0x8eu, 0xa6u, 0x94u, 0x60u, 0x3du
     }
 };
@@ -69,6 +75,7 @@ struct OptiLsfg4 {
     uint32_t       passes_per_frame;
     uint32_t       max_words;
     uint32_t       max_adds;
+    uint32_t       flow_scale_pct;
 
     int            step_active;
     int            force_restart;
@@ -167,6 +174,7 @@ static void lsfg_release_resources(OptiLsfg4 *s) {
     s->passes_per_frame = 0u;
     s->max_words       = 0u;
     s->max_adds        = 0u;
+    s->flow_scale_pct  = 0u;
     s->next_ring_slot  = 0u;
     s->steps_built     = 0u;
     s->restarts        = 0u;
@@ -214,9 +222,17 @@ void opti_lsfg4_format_status(const OptiLsfg4 *s, char *buf, size_t cap) {
         return;
     }
     if (s->reason == OPTI_LSFG4_OK) {
-        snprintf(buf, cap, "LSFG4: ready (%ux%u, %u passes, work %u MiB, file %u bytes)",
-                 OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H, (unsigned)s->passes_per_frame,
-                 (unsigned)(s->work_bytes >> 20), (unsigned)s->file_bytes);
+        if (s->flow_scale_pct != 0u) {
+            snprintf(buf, cap,
+                     "LSFG4: ready (%ux%u, flow %u%%, %u passes, work %u MiB, file %u bytes)",
+                     OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H, (unsigned)s->flow_scale_pct,
+                     (unsigned)s->passes_per_frame, (unsigned)(s->work_bytes >> 20),
+                     (unsigned)s->file_bytes);
+        } else {
+            snprintf(buf, cap, "LSFG4: ready (%ux%u, %u passes, work %u MiB, file %u bytes)",
+                     OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H, (unsigned)s->passes_per_frame,
+                     (unsigned)(s->work_bytes >> 20), (unsigned)s->file_bytes);
+        }
     } else {
         snprintf(buf, cap, "LSFG4 unavailable: %s%s%s (%u MiB work available)",
                  lsfg_reason_name_raw(s->reason),
@@ -477,6 +493,7 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
                                uint8_t *test_work, uint64_t test_work_cap) {
     uint8_t digest[OPTI_SHA256_BYTES];
     uint32_t i;
+    uint32_t verified_scale_pct = 0u;
     int allowed = 0;
     int rc;
     uint8_t *file_copy = NULL;
@@ -498,13 +515,14 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
         for (i = 0u; i < (uint32_t)(sizeof(k_lsfg4_verified_hashes) / sizeof(k_lsfg4_verified_hashes[0])); ++i) {
             if (memcmp(digest, k_lsfg4_verified_hashes[i], sizeof(digest)) == 0) {
                 allowed = 1;
+                verified_scale_pct = (i == 0u) ? 50u : 33u;
                 break;
             }
         }
     }
     if (!allowed) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_UNTRUSTED_HASH,
-                         "use the verified 3840x2160 50% reference pack");
+                         "use a verified 3840x2160 LSFG 4 pack (50% or 33% flow scale)");
     }
     if (len < sizeof(struct ngp_header)) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_BAD_PACK, "truncated header");
@@ -549,6 +567,7 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
     }
     s->file       = file_copy;
     s->file_bytes = (uint32_t)len;
+    s->flow_scale_pct = verified_scale_pct;
     s->graph_open = 1;
 
     /* 2. Allocate and place the GPU fixed part only after structural checks. */
