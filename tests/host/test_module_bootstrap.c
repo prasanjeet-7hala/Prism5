@@ -5561,8 +5561,8 @@ static void test_fg_append_match_nonchain_nested_ib(void) {
     typedef int64_t (*Submit6Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     static OptiFlipPacer pacer;
     static uint32_t root[8];
-    static uint32_t branch[80];
-    static uint32_t child[20][8];
+    static uint32_t branch[320];
+    static uint32_t child[80][8];
     OptiAdapterContext actx;
     OptiConfig acfg;
     OptiAgcSubmitDesc desc;
@@ -5580,7 +5580,7 @@ static void test_fg_append_match_nonchain_nested_ib(void) {
     for (i = 0u; i < (uint32_t)(sizeof(branch) / sizeof(branch[0])); ++i) {
         branch[i] = OPTI_PM4_NOP1;
     }
-    for (i = 0u; i < 20u; ++i) {
+    for (i = 0u; i < 80u; ++i) {
         for (uint32_t j = 0u; j < 8u; ++j) child[i][j] = OPTI_PM4_NOP1;
         branch[i * 4u] = 0xC0023F00u;
         branch[i * 4u + 1u] = (uint32_t)((uintptr_t)child[i] & UINT32_C(0xFFFFFFFC));
@@ -5588,14 +5588,15 @@ static void test_fg_append_match_nonchain_nested_ib(void) {
         branch[i * 4u + 3u] = 8u;
     }
 
-    /* Two levels of non-CHAIN IB1 calls; the match is the final of 20 leaves. */
+    /* Two levels of non-CHAIN IB1 calls; the final of 80 leaves must not be
+     * lost when a bounded breadth-first work queue fills on earlier siblings. */
     root[0] = 0xC0023F00u;
     root[1] = (uint32_t)((uintptr_t)branch & UINT32_C(0xFFFFFFFC));
     root[2] = (uint32_t)(((uint64_t)(uintptr_t)branch >> 32) & UINT64_C(0xFFFF));
     root[3] = (uint32_t)(sizeof(branch) / sizeof(branch[0]));
     pacer.rt_append_state = 1u;
     pacer.rt_append_active = 1u;
-    pacer.rt_append_probe_va = (uint64_t)(uintptr_t)child[19];
+    pacer.rt_append_probe_va = (uint64_t)(uintptr_t)child[79];
 
     opti_adapter_reset_registry();
     opti_adapter_register_builtins();

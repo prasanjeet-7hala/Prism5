@@ -9758,115 +9758,141 @@ static int opti_probe_fg_append_is_active(OptiFgSubmitAppendFn *cb_out, void **u
     return 1;
 }
 
+static uint32_t opti_probe_fg_append_safe_words(uint64_t va, uint32_t wc,
+                                                 uint32_t words_seen) {
+    uint32_t scan_wc = wc;
+    size_t span_b;
+    uint32_t safe_wc;
+
+    if (scan_wc > 32768u) scan_wc = 32768u;
+    if (words_seen >= 65536u) return 0u;
+    if (scan_wc > 65536u - words_seen) scan_wc = 65536u - words_seen;
+    span_b = opti_mem_readable_span(va, (size_t)scan_wc * sizeof(uint32_t));
+    safe_wc = (uint32_t)(span_b / sizeof(uint32_t));
+    return (safe_wc > scan_wc) ? scan_wc : safe_wc;
+}
+
 static int opti_probe_fg_append_match_tree(uint64_t              va,
                                            uint32_t              wc,
                                            OptiFgSubmitAppendFn  app_cb,
                                            void                 *app_user,
                                            uint64_t             *app_va_out,
                                            uint32_t             *app_wc_out) {
-    enum { OPTI_PROBE_FG_APPEND_MAX_IB_NODES = 64u };
+    enum { OPTI_PROBE_FG_APPEND_MAX_IB_DEPTH = 64u };
     struct OptiProbeFgIb {
         uint64_t va;
         uint32_t wc;
-    } pending[OPTI_PROBE_FG_APPEND_MAX_IB_NODES];
-    uint32_t pending_n    = 1u;
-    uint32_t pending_i    = 0u;
+        uint32_t safe_wc;
+        uint32_t cursor;
+        uint8_t  chain_end;
+    } stack[OPTI_PROBE_FG_APPEND_MAX_IB_DEPTH];
+    uint32_t depth        = 1u;
     uint32_t total_words  = 0u;
+    int      r;
 
     if (!app_cb || va == 0u || (va & 3u) != 0u || wc == 0u || wc > (1u << 20)) {
         return 0;
     }
-    pending[0].va = va;
-    pending[0].wc = wc;
+    stack[0].va        = va;
+    stack[0].wc        = wc;
+    stack[0].safe_wc   = opti_probe_fg_append_safe_words(va, wc, total_words);
+    stack[0].cursor    = 0u;
+    stack[0].chain_end = 0u;
 
-    /* Inspect a bounded execution tree. A regular IB call returns to its parent;
-     * a CHAIN IB transfers control and ends the parent command stream. */
-    while (pending_i < pending_n && total_words < 65536u) {
-        const uint64_t node_va = pending[pending_i].va;
-        const uint32_t node_wc = pending[pending_i].wc;
-        uint32_t       scan_wc;
-        uint32_t       safe_wc;
-        uint32_t       i = 0u;
-        size_t         span_b;
+    /* Walk depth-first so a wide tree cannot hide later siblings behind a
+     * fixed breadth-first queue. The depth and total-word limits still bound
+     * render-thread work, and CHAIN packets end only their parent stream. */
+    r = app_cb(app_user, stack[0].va, stack[0].wc,
+               app_va_out, app_wc_out);
+    if (r != 0) {
+        return (r > 0) ? 1 : -1;
+    }
+
+    while (depth != 0u && total_words < 65536u) {
+        struct OptiProbeFgIb *node = &stack[depth - 1u];
         const uint32_t *words;
-        int            r;
+        uint32_t hdr;
+        uint32_t type;
+        uint32_t size;
 
-        pending_i++;
-        r = app_cb(app_user, node_va, node_wc, app_va_out, app_wc_out);
-        if (r != 0) {
-            return (r > 0) ? 1 : -1;
-        }
-
-        scan_wc = node_wc;
-        if (scan_wc > 32768u) scan_wc = 32768u;
-        if (scan_wc > 65536u - total_words) scan_wc = 65536u - total_words;
-        span_b  = opti_mem_readable_span(node_va, (size_t)scan_wc * sizeof(uint32_t));
-        safe_wc = (uint32_t)(span_b / sizeof(uint32_t));
-        if (safe_wc > scan_wc) safe_wc = scan_wc;
-        if (safe_wc < 4u) {
-            total_words += safe_wc;
+        if (node->chain_end || node->safe_wc < 4u || node->cursor >= node->safe_wc) {
+            if (node->safe_wc < 4u) {
+                const uint32_t remain = 65536u - total_words;
+                total_words += node->safe_wc < remain ? node->safe_wc : remain;
+            }
+            depth--;
             continue;
         }
 
-        words = (const uint32_t *)(uintptr_t)node_va;
-        while (i < safe_wc && total_words + i < 65536u) {
-            const uint32_t hdr  = words[i];
-            const uint32_t type = hdr >> 30;
-            uint32_t       size;
+        words = (const uint32_t *)(uintptr_t)node->va;
+        hdr   = words[node->cursor];
+        type  = hdr >> 30;
+        if (type == 2u) {
+            node->cursor++;
+            total_words++;
+            continue;
+        }
+        if (type == 3u && (hdr & ~2u) == 0xFFFF1000u) {
+            node->cursor++;
+            total_words++;
+            continue;
+        }
+        if (type != 0u && type != 3u) {
+            node->cursor = node->safe_wc;
+            continue;
+        }
+        size = ((hdr >> 16) & 0x3FFFu) + 2u;
+        if (size > node->safe_wc - node->cursor || size > 65536u - total_words) {
+            node->cursor = node->safe_wc;
+            continue;
+        }
+        if (type == 3u &&
+            (((hdr >> 8) & 0xFFu) == OPTI_PM4_OP_INDIRECT_BUF0 ||
+             ((hdr >> 8) & 0xFFu) == OPTI_PM4_OP_INDIRECT_BUF1) && size >= 4u) {
+            const uint32_t packet_start = node->cursor;
+            const uint32_t *const packet = words + packet_start;
+            const uint32_t control = packet[3];
+            const uint64_t child_va = ((uint64_t)(packet[2] & 0xFFFFu) << 32) |
+                                      (uint64_t)(packet[1] & ~3u);
+            const uint32_t child_wc = control & 0xFFFFFu;
+            uint32_t seen;
+            int duplicate = 0;
 
-            if (type == 2u) {
-                i++;
+            node->cursor = packet_start + size;
+            total_words += size;
+            if (((control >> 20) & 1u) != 0u) {
+                node->chain_end = 1u;
+            }
+            if ((packet[1] & 3u) != 0u || (packet[2] & 0xFFFF0000u) != 0u ||
+                child_va == 0u || (child_va & 3u) != 0u || child_wc == 0u ||
+                child_wc > (1u << 20) || !opti_mem_is_plausible_addr(child_va) ||
+                opti_mem_readable_span(child_va, 4u * sizeof(uint32_t)) <
+                    4u * sizeof(uint32_t) || depth >= OPTI_PROBE_FG_APPEND_MAX_IB_DEPTH) {
                 continue;
             }
-            if (type != 0u && type != 3u) {
-                break;
-            }
-            size = ((hdr >> 16) & 0x3FFFu) + 2u;
-            if (type == 3u && (hdr & ~2u) == 0xFFFF1000u) {
-                i++;
-                continue;
-            }
-            if (size > safe_wc - i) {
-                break;
-            }
-            if (type == 3u &&
-                (((hdr >> 8) & 0xFFu) == OPTI_PM4_OP_INDIRECT_BUF0 ||
-                 ((hdr >> 8) & 0xFFu) == OPTI_PM4_OP_INDIRECT_BUF1) && size >= 4u) {
-                const uint32_t control = words[i + 3u];
-                const uint64_t child_va = ((uint64_t)(words[i + 2u] & 0xFFFFu) << 32) |
-                                          (uint64_t)(words[i + 1u] & ~3u);
-                const uint32_t child_wc = control & 0xFFFFFu;
-                uint32_t       seen;
-                int            duplicate = 0;
-
-                if ((words[i + 1u] & 3u) == 0u &&
-                    (words[i + 2u] & 0xFFFF0000u) == 0u &&
-                    child_va != 0u && (child_va & 3u) == 0u && child_wc != 0u &&
-                    child_wc <= (1u << 20) && opti_mem_is_plausible_addr(child_va) &&
-                    opti_mem_readable_span(child_va, 4u * sizeof(uint32_t)) >=
-                        4u * sizeof(uint32_t)) {
-                    for (seen = 0u; seen < pending_n; ++seen) {
-                        if (pending[seen].va == child_va) {
-                            duplicate = 1;
-                            break;
-                        }
-                    }
-                    if (!duplicate && pending_n < OPTI_PROBE_FG_APPEND_MAX_IB_NODES) {
-                        pending[pending_n].va = child_va;
-                        pending[pending_n].wc = child_wc;
-                        pending_n++;
-                    }
-                }
-                i += size;
-                if (((control >> 20) & 1u) != 0u) {
-                    /* Commands after a CHAIN packet in this buffer do not execute. */
+            for (seen = 0u; seen < depth; ++seen) {
+                if (stack[seen].va == child_va) {
+                    duplicate = 1;
                     break;
                 }
-                continue;
             }
-            i += size;
+            if (!duplicate) {
+                struct OptiProbeFgIb *child = &stack[depth++];
+                child->va        = child_va;
+                child->wc        = child_wc;
+                child->safe_wc   = opti_probe_fg_append_safe_words(child_va, child_wc,
+                                                                    total_words);
+                child->cursor    = 0u;
+                child->chain_end = 0u;
+                r = app_cb(app_user, child_va, child_wc, app_va_out, app_wc_out);
+                if (r != 0) {
+                    return (r > 0) ? 1 : -1;
+                }
+            }
+            continue;
         }
-        total_words += i;
+        node->cursor += size;
+        total_words += size;
     }
     return 0;
 }
