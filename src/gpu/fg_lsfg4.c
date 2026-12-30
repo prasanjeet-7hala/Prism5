@@ -23,8 +23,8 @@
 #include <string.h>
 
 /* Only packs listed here are accepted. These are the verified 3840x2160
- * packs at flow scales 50% and 33%, including the user's current 33% pack.
- * No other pack/hash is trusted implicitly; Flow Scale lives in the graph. */
+ * packs at flow scales 50%, 33%, and 25%, including the user's current 33%
+ * pack. No other pack/hash is trusted implicitly; Flow Scale lives in graph. */
 static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
     {
         0x7cu, 0x1cu, 0xb4u, 0x6eu, 0xcbu, 0xb1u, 0x2cu, 0x69u,
@@ -43,6 +43,12 @@ static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
         0xb8u, 0xf5u, 0x7bu, 0xf0u, 0xb6u, 0xd6u, 0x09u, 0xa6u,
         0x45u, 0xf1u, 0x2du, 0xddu, 0xc3u, 0xd4u, 0x58u, 0x56u,
         0x0au, 0x2au, 0x09u, 0x8eu, 0xa6u, 0x94u, 0x60u, 0x3du
+    },
+    {
+        0xfcu, 0x3bu, 0xd9u, 0x49u, 0x1du, 0xc2u, 0x21u, 0x51u,
+        0xfau, 0xb0u, 0xc4u, 0xb1u, 0x19u, 0x05u, 0x67u, 0xc4u,
+        0x45u, 0xbdu, 0x34u, 0x66u, 0x69u, 0xedu, 0xc6u, 0xaeu,
+        0x3cu, 0x35u, 0x5eu, 0x52u, 0xaeu, 0xe9u, 0xf7u, 0x0au
     }
 };
 
@@ -515,14 +521,14 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
         for (i = 0u; i < (uint32_t)(sizeof(k_lsfg4_verified_hashes) / sizeof(k_lsfg4_verified_hashes[0])); ++i) {
             if (memcmp(digest, k_lsfg4_verified_hashes[i], sizeof(digest)) == 0) {
                 allowed = 1;
-                verified_scale_pct = (i == 0u) ? 50u : 33u;
+                verified_scale_pct = (i == 0u) ? 50u : (i == 3u) ? 25u : 33u;
                 break;
             }
         }
     }
     if (!allowed) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_UNTRUSTED_HASH,
-                         "use a verified 3840x2160 LSFG 4 pack (50% or 33% flow scale)");
+                         "use a verified 3840x2160 LSFG 4 pack (50%, 33%, or 25% flow scale)");
     }
     if (len < sizeof(struct ngp_header)) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_BAD_PACK, "truncated header");
