@@ -9764,10 +9764,11 @@ static int opti_probe_fg_append_match_tree(uint64_t              va,
                                            void                 *app_user,
                                            uint64_t             *app_va_out,
                                            uint32_t             *app_wc_out) {
+    enum { OPTI_PROBE_FG_APPEND_MAX_IB_NODES = 64u };
     struct OptiProbeFgIb {
         uint64_t va;
         uint32_t wc;
-    } pending[16];
+    } pending[OPTI_PROBE_FG_APPEND_MAX_IB_NODES];
     uint32_t pending_n    = 1u;
     uint32_t pending_i    = 0u;
     uint32_t total_words  = 0u;
@@ -9850,7 +9851,7 @@ static int opti_probe_fg_append_match_tree(uint64_t              va,
                             break;
                         }
                     }
-                    if (!duplicate && pending_n < 16u) {
+                    if (!duplicate && pending_n < OPTI_PROBE_FG_APPEND_MAX_IB_NODES) {
                         pending[pending_n].va = child_va;
                         pending[pending_n].wc = child_wc;
                         pending_n++;

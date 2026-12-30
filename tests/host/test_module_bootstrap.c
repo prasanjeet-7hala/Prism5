@@ -5555,38 +5555,47 @@ cleanup_rt_append:
     assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
 }
 
-/* GTA can submit a short DCB that calls the command buffer containing SetFlip.
- * The SetFlip cursor is not inside that root DCB, so matching only its direct
- * address or CHAIN continuation leaves the append route permanently unverified. */
+/* GTA can submit a short DCB that calls a tree of command buffers containing
+ * SetFlip. Keep the exact-address match working beyond the first 16 nodes. */
 static void test_fg_append_match_nonchain_nested_ib(void) {
     typedef int64_t (*Submit6Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     static OptiFlipPacer pacer;
     static uint32_t root[8];
-    static uint32_t child[8];
+    static uint32_t branch[80];
+    static uint32_t child[20][8];
     OptiAdapterContext actx;
     OptiConfig acfg;
     OptiAgcSubmitDesc desc;
     uint64_t s16_got = (uint64_t)(uintptr_t)mock_rtapp_submit_dcb_s16;
+    uint32_t i;
 
     memset(&pacer, 0, sizeof(pacer));
     memset(root, 0, sizeof(root));
+    memset(branch, 0, sizeof(branch));
     memset(child, 0, sizeof(child));
     memset(&g_rtapp_sub, 0, sizeof(g_rtapp_sub));
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(root) / sizeof(root[0])); ++i) {
+    for (i = 0u; i < (uint32_t)(sizeof(root) / sizeof(root[0])); ++i) {
         root[i] = OPTI_PM4_NOP1;
     }
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(child) / sizeof(child[0])); ++i) {
-        child[i] = OPTI_PM4_NOP1;
+    for (i = 0u; i < (uint32_t)(sizeof(branch) / sizeof(branch[0])); ++i) {
+        branch[i] = OPTI_PM4_NOP1;
+    }
+    for (i = 0u; i < 20u; ++i) {
+        for (uint32_t j = 0u; j < 8u; ++j) child[i][j] = OPTI_PM4_NOP1;
+        branch[i * 4u] = 0xC0023F00u;
+        branch[i * 4u + 1u] = (uint32_t)((uintptr_t)child[i] & UINT32_C(0xFFFFFFFC));
+        branch[i * 4u + 2u] = (uint32_t)(((uint64_t)(uintptr_t)child[i] >> 32) & UINT64_C(0xFFFF));
+        branch[i * 4u + 3u] = 8u;
     }
 
-    /* PKT3_INDIRECT_BUFFER1 with CHAIN clear: return to the parent after child. */
+    /* Two levels of non-CHAIN IB1 calls; the match is the final of 20 leaves. */
     root[0] = 0xC0023F00u;
-    root[1] = (uint32_t)((uintptr_t)child & UINT32_C(0xFFFFFFFC));
-    root[2] = (uint32_t)(((uint64_t)(uintptr_t)child >> 32) & UINT64_C(0xFFFF));
-    root[3] = (uint32_t)(sizeof(child) / sizeof(child[0]));
+    root[1] = (uint32_t)((uintptr_t)branch & UINT32_C(0xFFFFFFFC));
+    root[2] = (uint32_t)(((uint64_t)(uintptr_t)branch >> 32) & UINT64_C(0xFFFF));
+    root[3] = (uint32_t)(sizeof(branch) / sizeof(branch[0]));
     pacer.rt_append_state = 1u;
     pacer.rt_append_active = 1u;
-    pacer.rt_append_probe_va = (uint64_t)(uintptr_t)child;
+    pacer.rt_append_probe_va = (uint64_t)(uintptr_t)child[19];
 
     opti_adapter_reset_registry();
     opti_adapter_register_builtins();
