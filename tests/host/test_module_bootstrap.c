@@ -5032,6 +5032,8 @@ static uint64_t mock_pbz_native_cursor(void *dcb, int32_t handle, int32_t idx,
 }
 
 static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_cursor) {
+    const int native_cursor_return = late_cursor == 14;
+    if (native_cursor_return) late_cursor = 0;
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
     if (lazy_open) late_cursor = late_cursor == 9 ? 1 : 6;
     const int reset_before_submit = late_cursor == 7 || late_cursor == 8;
@@ -5251,8 +5253,16 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     } else {
         /* 1. Exercise the normal probe, then confirm via the actual SubmitDcb hook. */
         cb.up = &dcb_buf[0];
+        if (native_cursor_return) {
+            pbz_switch_on_flip = NULL;
+            pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
+        }
         assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0) != 0u);
         assert(pacer.rt_append_state == 1u && pacer.rt_append_active == 1u && g_mock_vo.orig_calls == 1u);
+        if (native_cursor_return) {
+            pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+            assert(pacer.rt_append_probe_va == (uint64_t)(uintptr_t)(dcb_buf + 4));
+        }
     }
     sdesc.words      = dcb_buf;
     sdesc.word_count = 120u;
@@ -6489,6 +6499,8 @@ int main(void) {
     test_vk_stub_fail_closed_standby_and_init_log();
     test_small_dcb_passthrough_antilag_gate_and_median_refresh();
     test_small_dcb_render_thread_ib1_append(0);
+    /* Verify that an in-range native SetFlip packet refines the pre-call cursor. */
+    test_small_dcb_render_thread_ib1_append(14);
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);

@@ -119,6 +119,7 @@ typedef int32_t (*OptiPacerReleaseDirectFn)(int64_t, size_t);
 
 static OptiFlipPacer *volatile g_active_pacer = NULL;
 static volatile uint32_t        g_rt_append_probe_miss_logs;
+static volatile uint32_t        g_rt_append_cursor_logs;
 
 /* =========================================================================
  * Lock-Free Detail String Seqlock
@@ -5778,10 +5779,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 }
                 if (can_append && (st_app == 0u || st_app == 1u)) {
                     if (__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u) {
+                        const uint64_t probe_before = (uint64_t)(uintptr_t)cb_chk->up;
                         if (p->cfg.pbz_base || p->cfg.pbz_pro) {
                             __atomic_store_n(&p->pbz_probe_generation, __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                         }
-                        __atomic_store_n(&p->rt_append_probe_va, (uint64_t)(uintptr_t)cb_chk->up, __ATOMIC_RELEASE);
+                        __atomic_store_n(&p->rt_append_probe_va, probe_before, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_state, 1u, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
                         __atomic_fetch_add(&p->rt_append_probes, 1u, __ATOMIC_RELAXED);
@@ -5792,7 +5794,44 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
                         __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
                         pacer_lsfg_retire_claim(p, lsfg_gen);
-                        return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
+                        {
+                            const uint64_t native_packet = orig_fn
+                                ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9)
+                                : 0u;
+                            const uintptr_t packet_va = (uintptr_t)native_packet;
+                            const uintptr_t base = (uintptr_t)cb_chk->bottom;
+                            const uintptr_t up = (uintptr_t)cb_chk->up;
+                            const uintptr_t down = (uintptr_t)cb_chk->down;
+                            const uintptr_t top = (uintptr_t)cb_chk->top;
+                            if (packet_va != 0u && ((base | up | down | top | packet_va) & 3u) == 0u &&
+                                base <= packet_va && packet_va < up && up <= down && down <= top &&
+                                top - base <= (1u << 22) &&
+                                __atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE) &&
+                                __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
+                                uint64_t expected = probe_before;
+                                /* Some AGC versions return the actual SetFlip packet address.
+                                 * Prefer it when it points into the written part of this CB;
+                                 * otherwise retain the pre-call cursor. */
+                                (void)__atomic_compare_exchange_n(&p->rt_append_probe_va, &expected,
+                                                                  (uint64_t)packet_va, 0,
+                                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                            }
+                            {
+                                const uint32_t diag_i = __atomic_fetch_add(&g_rt_append_cursor_logs, 1u,
+                                                                            __ATOMIC_RELAXED);
+                                if (diag_i < 8u) {
+                                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                                                   "rt_append_cursor: n=%u before=0x%llx ret=0x%llx up=0x%llx chosen=0x%llx",
+                                                   (unsigned)(diag_i + 1u),
+                                                   (unsigned long long)probe_before,
+                                                   (unsigned long long)native_packet,
+                                                   (unsigned long long)up,
+                                                   (unsigned long long)__atomic_load_n(&p->rt_append_probe_va,
+                                                                                       __ATOMIC_ACQUIRE));
+                                }
+                            }
+                            return native_packet;
+                        }
                     }
                     __atomic_store_n(&p->rt_append_state, pbz_x2 ? 4u : 3u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
