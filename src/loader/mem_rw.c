@@ -932,7 +932,9 @@ const OptiDynsecNidSpec g_opti_dynsec_nid_specs[OPTI_AUTO_DIAG_MAX_HOOKS] = {
     { "AgcSubmitMultiDcbs", "6UzEidRZwkg" }, /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB */
     { "AgcSubmitMultiAcbs", "HF3YllT3mXU" }, /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB */
     { "AgcSubmitCommandBuffer", "b4fpgH5ZXxQ" }, /* OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER */
-    { "AgcSubmitMultiCommandBuffers", "Fj7r9EHzF38" } /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS */
+    { "AgcSubmitMultiCommandBuffers", "Fj7r9EHzF38" }, /* OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS */
+    { "AgcAgrSubmitDcb", "AhGvpITrf4M" }, /* OPTI_DYNHOOK_AGC_AGR_SUBMIT_DCB */
+    { "AgcAgrSubmitMultiDcbs", "+T8Xo6LtFJI" } /* OPTI_DYNHOOK_AGC_AGR_SUBMIT_MULTI_DCB */
 };
 
 static int dynsec_decode_sce_b64_id(const char *s, size_t len) {

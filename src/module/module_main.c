@@ -740,7 +740,11 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                 ((m->adapter_ctx.agc_submit_dcb_got_va != 0u &&
                   (m->adapter_ctx.agc_submit_dcb_got_va & 7ull) == 0u) ||
                  (m->adapter_ctx.agc_submit_multi_dcb_got_va != 0u &&
-                  (m->adapter_ctx.agc_submit_multi_dcb_got_va & 7ull) == 0u));
+                  (m->adapter_ctx.agc_submit_multi_dcb_got_va & 7ull) == 0u) ||
+                 (m->adapter_ctx.agc_agr_submit_dcb_got_va != 0u &&
+                  (m->adapter_ctx.agc_agr_submit_dcb_got_va & 7ull) == 0u) ||
+                 (m->adapter_ctx.agc_agr_submit_multi_dcb_got_va != 0u &&
+                  (m->adapter_ctx.agc_agr_submit_multi_dcb_got_va & 7ull) == 0u));
             __atomic_fetch_and(&m->shm->pending_cmds, ~(uint32_t)OPTI_CMD_TRIGGER_PROBE, __ATOMIC_ACQ_REL);
             if (m->adapter_installed && cur_ad && cur_ad->kind == OPTI_ADAPTER_PSSR &&
                 has_live_dcb_got && !m->critical_low_dmem && module_vk_available(m)) {
@@ -831,7 +835,11 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                 ((m->adapter_ctx.agc_submit_dcb_got_va != 0u &&
                   (m->adapter_ctx.agc_submit_dcb_got_va & 7ull) == 0u) ||
                  (m->adapter_ctx.agc_submit_multi_dcb_got_va != 0u &&
-                  (m->adapter_ctx.agc_submit_multi_dcb_got_va & 7ull) == 0u));
+                  (m->adapter_ctx.agc_submit_multi_dcb_got_va & 7ull) == 0u) ||
+                 (m->adapter_ctx.agc_agr_submit_dcb_got_va != 0u &&
+                  (m->adapter_ctx.agc_agr_submit_dcb_got_va & 7ull) == 0u) ||
+                 (m->adapter_ctx.agc_agr_submit_multi_dcb_got_va != 0u &&
+                  (m->adapter_ctx.agc_agr_submit_multi_dcb_got_va & 7ull) == 0u));
             const int          want_dcb_over_pssr =
                 (has_live_dcb_got &&
                  ((m->cfg.upscaler != (uint32_t)OPTI_UPSCALER_OFF &&
@@ -1725,6 +1733,8 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
             m->adapter_ctx.agc_submit_multi_acb_got_va = m->boot_copy.agc_submit_multi_acb_got_va;
             m->adapter_ctx.agc_submit_command_buffer_got_va = m->boot_copy.agc_submit_command_buffer_got_va;
             m->adapter_ctx.agc_submit_multi_command_buffers_got_va = m->boot_copy.agc_submit_multi_command_buffers_got_va;
+            m->adapter_ctx.agc_agr_submit_dcb_got_va = m->boot_copy.agc_agr_submit_dcb_got_va;
+            m->adapter_ctx.agc_agr_submit_multi_dcb_got_va = m->boot_copy.agc_agr_submit_multi_dcb_got_va;
             m->adapter_ctx.gnm_submit_cb_got_va        = m->boot_copy.gnm_submit_cb_got_va;
             m->adapter_ctx.pssr_size_got_va      = m->boot_copy.pssr_size_got_va;
             m->adapter_ctx.pssr_write_got_va     = m->boot_copy.pssr_write_got_va;

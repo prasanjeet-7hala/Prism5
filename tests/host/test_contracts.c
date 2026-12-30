@@ -314,13 +314,15 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
                        strlen(OPTI_VERSION_BASE_STR) + 2u) == 0);
         assert(strstr(OPTI_VERSION_STR, OPTI_BUILD_GIT_SHA) != NULL);
         assert(OPTI_VERSION_STR[strlen(OPTI_VERSION_STR) - 1u] == ')');
-        assert(OPTI_IPC_VERSION == 3u);
-        assert(OPTI_BOOTSTRAP_VERSION == 3u);
-        assert(OPTI_AUTO_DIAG_MAX_HOOKS == 18u);
+        assert(OPTI_IPC_VERSION == 4u);
+        assert(OPTI_BOOTSTRAP_VERSION == 4u);
+        assert(OPTI_AUTO_DIAG_MAX_HOOKS == 20u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB == 14u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB == 15u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER == 16u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS == 17u);
+        assert(OPTI_DYNHOOK_AGC_AGR_SUBMIT_DCB == 18u);
+        assert(OPTI_DYNHOOK_AGC_AGR_SUBMIT_MULTI_DCB == 19u);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_MISSING), "missing") == 0);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_FOUND_LAZY), "found_lazy") == 0);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_FOUND_BOUND), "found_bound") == 0);
@@ -382,6 +384,8 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             b2.fn_agc_suspend_point        = UINT64_C(0x80020010);
             b2.agc_submit_multi_dcb_got_va = UINT64_C(0x40010070);
             b2.agc_submit_multi_acb_got_va = UINT64_C(0x40010078);
+            b2.agc_agr_submit_dcb_got_va = UINT64_C(0x40010080);
+            b2.agc_agr_submit_multi_dcb_got_va = UINT64_C(0x40010088);
             assert(b2.vk_win_rsv_va == 0u && b2.vk_win_rsv_bytes == 0u);
             assert(sizeof(OptiModuleBootstrap) <= 0x4000u);
             b2.vk_win_rsv_va               = UINT64_C(0x2FE000000);
@@ -391,6 +395,8 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             memset(&actx, 0, sizeof(actx));
             actx.agc_submit_dcb_got_va       = b2.agc_submit_dcb_got_va;
             actx.agc_submit_multi_dcb_got_va = b2.agc_submit_multi_dcb_got_va;
+            actx.agc_agr_submit_dcb_got_va = b2.agc_agr_submit_dcb_got_va;
+            actx.agc_agr_submit_multi_dcb_got_va = b2.agc_agr_submit_multi_dcb_got_va;
             actx.agc_submit_acb_got_va       = b2.agc_submit_acb_got_va;
             actx.agc_submit_multi_acb_got_va = b2.agc_submit_multi_acb_got_va;
             actx.gnm_submit_cb_got_va        = b2.gnm_submit_cb_got_va;
@@ -400,6 +406,8 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             assert(actx.pssr_write_got_va == UINT64_C(0x40010068) &&
                    actx.agc_submit_multi_dcb_got_va == UINT64_C(0x40010070) &&
                    actx.agc_submit_multi_acb_got_va == UINT64_C(0x40010078) &&
+                   actx.agc_agr_submit_dcb_got_va == UINT64_C(0x40010080) &&
+                   actx.agc_agr_submit_multi_dcb_got_va == UINT64_C(0x40010088) &&
                    actx.shared_state == &shm);
         }
     }

@@ -107,7 +107,9 @@ static int opti_mgr_wants_live_dcb_over_pssr(const OptiAdapterContext *ctx) {
         return 0;
     }
     has_dcb_got = ((ctx->agc_submit_dcb_got_va != 0u && (ctx->agc_submit_dcb_got_va & 7ull) == 0u) ||
-                   (ctx->agc_submit_multi_dcb_got_va != 0u && (ctx->agc_submit_multi_dcb_got_va & 7ull) == 0u));
+                   (ctx->agc_submit_multi_dcb_got_va != 0u && (ctx->agc_submit_multi_dcb_got_va & 7ull) == 0u) ||
+                   (ctx->agc_agr_submit_dcb_got_va != 0u && (ctx->agc_agr_submit_dcb_got_va & 7ull) == 0u) ||
+                   (ctx->agc_agr_submit_multi_dcb_got_va != 0u && (ctx->agc_agr_submit_multi_dcb_got_va & 7ull) == 0u));
     if (!has_dcb_got) {
         return 0;
     }

@@ -357,6 +357,8 @@ typedef struct OptiAdapterContext {
     uint64_t agc_submit_multi_acb_got_va;
     uint64_t agc_submit_command_buffer_got_va;
     uint64_t agc_submit_multi_command_buffers_got_va;
+    uint64_t agc_agr_submit_dcb_got_va;
+    uint64_t agc_agr_submit_multi_dcb_got_va;
     uint64_t gnm_submit_cb_got_va;
     uint64_t pssr_size_got_va;
     uint64_t pssr_write_got_va;

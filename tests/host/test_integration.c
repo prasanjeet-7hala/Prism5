@@ -3692,8 +3692,8 @@ static OPTI_TEST_NOINLINE void test_wave1_dynsec_param_json_of_fg_zero_flicker_a
         const uint64_t data_sz   = UINT64_C(0x4000000);
         const uint64_t span      = UINT64_C(0xE000000);
         uint8_t        pltrela[12 * 24];
-        uint8_t        rela[8 * 24];
-        uint8_t        syms[21 * 24];
+        uint8_t        rela[10 * 24];
+        uint8_t        syms[23 * 24];
         char           strs[1024];
         uint8_t        dyn[32];
         uint64_t       got_out[OPTI_AUTO_DIAG_MAX_HOOKS];
@@ -3708,8 +3708,8 @@ static OPTI_TEST_NOINLINE void test_wave1_dynsec_param_json_of_fg_zero_flicker_a
         memset(strs, 0, sizeof(strs));
         memset(dyn, 0, sizeof(dyn));
 
-        /* Build symtab[1..18] = all canonical NIDs, sym[19] = unmatched AGC NID,
-         * sym[20] = libc NID. */
+        /* Build symtab[1..20] = all canonical NIDs, sym[21] = unmatched AGC NID,
+         * sym[22] = libc NID. */
         for (i = 0u; i < OPTI_AUTO_DIAG_MAX_HOOKS; ++i) {
             char     entry[96];
             uint32_t st_name = (uint32_t)str_pos;
@@ -3720,20 +3720,20 @@ static OPTI_TEST_NOINLINE void test_wave1_dynsec_param_json_of_fg_zero_flicker_a
             memcpy(syms + (i + 1u) * 24u, &st_name, 4u);
             str_pos += (size_t)n + 1u;
         }
-        /* sym[19]: unmatched graphics NID (lib tag 'B' -> DT_SCE_IMPORT_LIB libSceAgcDriver) */
+        /* sym[21]: unmatched graphics NID (lib tag 'B' -> DT_SCE_IMPORT_LIB libSceAgcDriver) */
         {
             uint32_t st_name = (uint32_t)str_pos;
             const char *s17 = "ZzYyXxWwVvU#B#libSceAgcDriver";
             memcpy(strs + str_pos, s17, strlen(s17) + 1u);
-            memcpy(syms + 19u * 24u, &st_name, 4u);
+            memcpy(syms + 21u * 24u, &st_name, 4u);
             str_pos += strlen(s17) + 1u;
         }
-        /* sym[20]: non-graphics libc NID (MUST be ignored in unmatched_gfx_nids!) */
+        /* sym[22]: non-graphics libc NID (MUST be ignored in unmatched_gfx_nids!) */
         {
             uint32_t st_name = (uint32_t)str_pos;
             const char *s18 = "LibcFooBar1#C#libSceLibc";
             memcpy(strs + str_pos, s18, strlen(s18) + 1u);
-            memcpy(syms + 20u * 24u, &st_name, 4u);
+            memcpy(syms + 22u * 24u, &st_name, 4u);
             str_pos += strlen(s18) + 1u;
         }
         /* DT_SCE_IMPORT_LIB entry mapping base64 lib_id=1 ('B') -> "libSceAgcDriver" */
@@ -3754,11 +3754,11 @@ static OPTI_TEST_NOINLINE void test_wave1_dynsec_param_json_of_fg_zero_flicker_a
             memcpy(pltrela + i * 24u + 0u, &r_off, 8u);
             memcpy(pltrela + i * 24u + 8u, &r_inf, 8u);
         }
-        /* Put PSSR + all four multi/command-buffer submit NIDs + unmatched gfx + libc in rela. */
+        /* Put PSSR + all six multi/command-buffer submit NIDs + unmatched gfx + libc in rela. */
         {
-            const uint32_t r_syms[8]  = { 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u };
-            const uint32_t r_types[8] = { 6u,  1u,  7u,  7u,  7u,  7u,  6u,  6u  };
-            for (i = 0u; i < 8u; ++i) {
+            const uint32_t r_syms[10]  = { 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u };
+            const uint32_t r_types[10] = { 6u,  1u,  7u,  7u,  7u,  7u,  7u,  7u,  6u,  6u  };
+            for (i = 0u; i < 10u; ++i) {
                 uint64_t r_off = UINT64_C(0x20000) + (uint64_t)i * 8u;
                 uint64_t r_inf = ((uint64_t)r_syms[i] << 32) | (uint64_t)r_types[i];
                 memcpy(rela + i * 24u + 0u, &r_off, 8u);
@@ -3781,6 +3781,8 @@ static OPTI_TEST_NOINLINE void test_wave1_dynsec_param_json_of_fg_zero_flicker_a
         assert(got_out[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB] == data_base + UINT64_C(0x20018));
         assert(got_out[OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER] == data_base + UINT64_C(0x20020));
         assert(got_out[OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS] == data_base + UINT64_C(0x20028));
+        assert(got_out[OPTI_DYNHOOK_AGC_AGR_SUBMIT_DCB] == data_base + UINT64_C(0x20030));
+        assert(got_out[OPTI_DYNHOOK_AGC_AGR_SUBMIT_MULTI_DCB] == data_base + UINT64_C(0x20038));
         assert(unm_cnt == 1u);
         assert(strcmp(unm[0].nid, "ZzYyXxWwVvU") == 0);
         assert(strstr(unm[0].lib, "Agc") != NULL);

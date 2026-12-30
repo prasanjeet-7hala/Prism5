@@ -27,10 +27,10 @@ extern "C" {
 #endif
 
 #define OPTI_IPC_MAGIC         UINT64_C(0x31435049354D5250) /* "PRM5IPC1" */
-#define OPTI_IPC_VERSION       3u
+#define OPTI_IPC_VERSION       4u
 
 #define OPTI_BOOTSTRAP_MAGIC   UINT64_C(0x31544F42354D5250) /* "PRM5BOT1" */
-#define OPTI_BOOTSTRAP_VERSION 3u
+#define OPTI_BOOTSTRAP_VERSION 4u
 
 /* =========================================================================
  * Daemon & In-Game Lifecycle States
@@ -185,7 +185,7 @@ typedef struct OptiRuntimeTelemetry {
 /* =========================================================================
  * Structured Zero-INI Auto-Attach Diagnostics (Web UI /api/report & Logs)
  * ========================================================================= */
-#define OPTI_AUTO_DIAG_MAX_HOOKS        18u
+#define OPTI_AUTO_DIAG_MAX_HOOKS        20u
 #define OPTI_AUTO_DIAG_MAX_UNMATCHED    48u
 #define OPTI_AUTO_DIAG_MAX_ADAPTERS     6u
 #define OPTI_AUTO_DIAG_MAX_MISSING_CAND 12u
@@ -225,7 +225,9 @@ typedef enum OptiDynsecHookIndex {
     OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB = 14u, /* sceAgcDriverSubmitMultiDcbs       (6UzEidRZwkg) */
     OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB = 15u, /* sceAgcDriverSubmitMultiAcbs       (HF3YllT3mXU) */
     OPTI_DYNHOOK_AGC_SUBMIT_COMMAND_BUFFER = 16u, /* sceAgcDriverSubmitCommandBuffer (b4fpgH5ZXxQ) */
-    OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS = 17u /* sceAgcDriverSubmitMultiCommandBuffers (Fj7r9EHzF38) */
+    OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS = 17u, /* sceAgcDriverSubmitMultiCommandBuffers (Fj7r9EHzF38) */
+    OPTI_DYNHOOK_AGC_AGR_SUBMIT_DCB = 18u, /* sceAgcDriverAgrSubmitDcb (AhGvpITrf4M) */
+    OPTI_DYNHOOK_AGC_AGR_SUBMIT_MULTI_DCB = 19u /* sceAgcDriverAgrSubmitMultiDcbs (+T8Xo6LtFJI) */
 } OptiDynsecHookIndex;
 
 typedef struct OptiDynsecHookEntry {
@@ -470,6 +472,8 @@ typedef struct OptiModuleBootstrap {
     uint64_t agc_submit_multi_acb_got_va; /* sceAgcDriverSubmitMultiAcbs (HF3YllT3mXU) */
     uint64_t agc_submit_command_buffer_got_va; /* sceAgcDriverSubmitCommandBuffer (b4fpgH5ZXxQ) */
     uint64_t agc_submit_multi_command_buffers_got_va; /* sceAgcDriverSubmitMultiCommandBuffers (Fj7r9EHzF38) */
+    uint64_t agc_agr_submit_dcb_got_va; /* sceAgcDriverAgrSubmitDcb (AhGvpITrf4M) */
+    uint64_t agc_agr_submit_multi_dcb_got_va; /* sceAgcDriverAgrSubmitMultiDcbs (+T8Xo6LtFJI) */
     uint64_t vk_win_rsv_va;               /* Pre-reserved 32-bit VA window in [0x2_0002_0000..0x3_0000_0000) */
     uint64_t vk_win_rsv_bytes;            /* Pre-reserved span in bytes (0 if none; released on init/shutdown) */
 } OptiModuleBootstrap;

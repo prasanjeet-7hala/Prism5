@@ -3440,6 +3440,52 @@ static OPTI_TEST_NOINLINE void test_submit_multi_dcbs_layout_d_parallel_and_a1d_
     printf("[PASS] test_submit_multi_dcbs_layout_d_parallel_and_a1d_log\n");
 }
 
+static OPTI_TEST_NOINLINE void test_agr_submit_dcb_got_routes(void) {
+    typedef int64_t (*SubmitFn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    OptiAdapterContext ctx;
+    OptiConfig cfg;
+    uint64_t agr_dcb_got = (uint64_t)(uintptr_t)&fake_orig_submit_dcb;
+    uint64_t agr_multi_got = (uint64_t)(uintptr_t)&fake_orig_submit_multi_dcbs;
+    const uint64_t orig_dcb = agr_dcb_got;
+    const uint64_t orig_multi = agr_multi_got;
+    uint32_t nop[2] = { 0xFFFF1000u, 0xFFFF1000u };
+    OptiProbeAgcSubmitDesc desc = { nop, 2u, 0u };
+    OptiSharedState *shm = (OptiSharedState *)calloc(1u, sizeof(*shm));
+
+    assert(shm != NULL);
+    opti_config_init_defaults(&cfg);
+    cfg.upscaler = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode = (uint32_t)OPTI_FG_OFF;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.title_id = "PPSA01547";
+    ctx.console_model = (uint32_t)OPTI_CONSOLE_BASE;
+    ctx.config = &cfg;
+    ctx.agc_agr_submit_dcb_got_va = (uint64_t)(uintptr_t)&agr_dcb_got;
+    ctx.agc_agr_submit_multi_dcb_got_va = (uint64_t)(uintptr_t)&agr_multi_got;
+    ctx.shared_state = shm;
+    opti_ipc_init(shm);
+    opti_adapter_reset_registry();
+    opti_adapter_register_builtins();
+    opti_probe_reset_live_capture();
+
+    assert(opti_adapter_install_active(&ctx) == 0);
+    assert(agr_dcb_got != orig_dcb && agr_multi_got != orig_multi);
+    g_mock_submit_calls = 0u;
+    g_mock_multi_calls = 0u;
+    assert(((SubmitFn)(uintptr_t)agr_dcb_got)((uint64_t)(uintptr_t)&desc, 2u, 3u, 4u, 5u, 6u) == 0x42);
+    assert(g_mock_submit_calls == 1u);
+    assert(((SubmitFn)(uintptr_t)agr_multi_got)((uint64_t)(uintptr_t)&desc, 1u, 3u, 4u, 5u, 6u) == INT64_C(0x1337CAFE));
+    assert(g_mock_multi_calls == 1u && g_mock_multi_args[0] == (uint64_t)(uintptr_t)&desc &&
+           g_mock_multi_args[1] == 1u &&
+           g_mock_multi_args[5] == 6u);
+
+    opti_adapter_uninstall_active(&ctx);
+    assert(agr_dcb_got == orig_dcb && agr_multi_got == orig_multi);
+    opti_probe_reset_live_capture();
+    free(shm);
+    printf("[PASS] test_agr_submit_dcb_got_routes\n");
+}
+
 /* =========================================================================
  * Test 28: UE5 RDG Pooled 2720x1532 Sub-Rect Cluster (gx=322, gy=181),
  *          0x38 GBuffer Rejection, >65K-Word Tail Walk Cap, & 1-Time Forensic Log
@@ -12223,6 +12269,7 @@ static OPTI_TEST_NOINLINE void test_splice_role_alias_and_subdisplay_display_pas
 }
 
 int main(void) {
+    test_agr_submit_dcb_got_routes();
     test_title_id_validation();
     test_embedded_profiles_and_resolution();
     test_ini_roundtrip_and_malformed_patch();
