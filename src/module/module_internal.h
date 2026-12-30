@@ -121,6 +121,7 @@ int  opti_module_host_start(OptiModuleBootstrap *boot);
 int  opti_module_host_tick(void);
 void opti_module_host_stop(void);
 int  opti_module_is_running(void);
+int  opti_module_is_gta_vi_title(const char *title_id, uint32_t console_model);
 void opti_module_host_advance_swap_warmup_ms(uint64_t delta_ms);
 int  opti_module_eval_compile_heap_trim(uint32_t console_model,
                                         uint64_t total_free_bytes,

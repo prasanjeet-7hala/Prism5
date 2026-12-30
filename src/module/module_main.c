@@ -1537,10 +1537,10 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
         opti_gpu_pipeline_set_dmem_ops(&m->gpu, &lops);
     }
 
-    /* Both models use the same FG overlay and pan rules, independent of pacing. */
-    m->gpu.gta_vi_fg = (memcmp(m->boot_copy.title_id, "PPSA38500", 10u) == 0 &&
-                        (m->boot_copy.console_model == (uint32_t)OPTI_CONSOLE_BASE ||
-                         m->boot_copy.console_model == (uint32_t)OPTI_CONSOLE_PRO));
+    /* Both GTA VI title IDs use the same FG overlay and pan rules, independent
+     * of the version-specific profile hooks. */
+    m->gpu.gta_vi_fg = (uint8_t)opti_module_is_gta_vi_title(
+        m->boot_copy.title_id, m->boot_copy.console_model);
     m->gpu.guard_scale_view = (m->boot_copy.flags &
         (OPTI_BOOT_FLAG_SCALE_VIEW | OPTI_BOOT_FLAG_EMPTY_PRESENT)) != 0u;
     m->gpu.half_mv = (m->boot_copy.flags & OPTI_BOOT_FLAG_HALF_MV) != 0u;
@@ -1950,6 +1950,17 @@ void opti_module_host_stop(void) {
 
 int opti_module_is_running(void) {
     return __atomic_load_n(&g_mod.running, __ATOMIC_ACQUIRE);
+}
+
+int opti_module_is_gta_vi_title(const char *title_id, uint32_t console_model) {
+    if (!title_id ||
+        (console_model != (uint32_t)OPTI_CONSOLE_BASE &&
+         console_model != (uint32_t)OPTI_CONSOLE_PRO)) {
+        return 0;
+    }
+    return (strcmp(title_id, "PPSA01547") == 0 || strcmp(title_id, "PPSA38500") == 0)
+               ? 1
+               : 0;
 }
 
 void opti_module_host_advance_swap_warmup_ms(uint64_t delta_ms) {
