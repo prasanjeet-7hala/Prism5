@@ -7312,12 +7312,9 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
         if (probe_va == 0u) {
             return -1;
         }
-        /* The AGC DCB descriptor is [dcb_va, dcb_end), while OptiAgcCbHead.up
-         * is the exclusive write cursor. A valid SubmitDcb can therefore end
-         * exactly at the cursor we sampled before SetFlip appended its final
-         * commands. Accept that one-past-end cursor as confirmation of this
-         * DCB; no bytes at or beyond dcb_end are read or modified here. */
-        if (probe_va >= dcb_va && probe_va <= dcb_end) {
+        /* Only accept a probe address inside this submitted DCB. The end is
+         * exclusive; an exact one-past-end cursor can belong to later work. */
+        if (probe_va >= dcb_va && probe_va < dcb_end) {
             if ((p->cfg.pbz_base || p->cfg.pbz_pro) &&
                 (__atomic_load_n(&p->pbz_probe_generation, __ATOMIC_ACQUIRE) !=
                      __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) ||
