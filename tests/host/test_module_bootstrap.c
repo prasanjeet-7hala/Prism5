@@ -5380,7 +5380,6 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) != 0u);
     if (gta_missing_append_buffers) {
         assert(pacer.rt_append_need_bufs == 1u && !pacer.vo_submit_ready);
-        pacer.ops.dmem_alloc = fpo.dmem_alloc;
         assert(opti_flip_pacer_step_worker(&pacer) >= 0);
         assert(pacer.vo_submit_ready == 1u && pacer.rt_append_need_bufs == 0u);
         goto cleanup_rt_append;

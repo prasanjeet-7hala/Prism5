@@ -121,7 +121,6 @@ typedef int32_t (*OptiPacerReleaseDirectFn)(int64_t, size_t);
 static OptiFlipPacer *volatile g_active_pacer = NULL;
 static volatile uint32_t        g_rt_append_probe_miss_logs;
 static volatile uint32_t        g_rt_append_cursor_logs;
-static volatile uint32_t        g_rt_append_preflight_logs;
 
 /* =========================================================================
  * Lock-Free Detail String Seqlock
@@ -5239,50 +5238,23 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
 
     pacer_record_flip_order(p, buf_idx, prev_idx);
 
-    {
-        const uint8_t vo_ready = __atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE);
-        uint32_t      preflight = 0u;
-        if (cut) { preflight |= 1u << 0; }
-        if (in_flight > max_in_flight) { preflight |= 1u << 1; }
-        if (prev_idx < 0) { preflight |= 1u << 2; }
-        if (prev_idx == buf_idx) { preflight |= 1u << 3; }
-        if (cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count) { preflight |= 1u << 4; }
-        if (flush_pkt == NULL) { preflight |= 1u << 5; }
-        if (p->cfg.gpu_label_va == 0u) { preflight |= 1u << 6; }
-        if (__atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u) {
-            preflight |= 1u << 7;
+    if (cut || in_flight > max_in_flight || prev_idx < 0 || prev_idx == buf_idx ||
+        cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count ||
+        flush_pkt == NULL || p->cfg.gpu_label_va == 0u ||
+        __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) != 0u ||
+        !__atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE)) {
+        if (is_lsfg) {
+            __atomic_fetch_add(&p->stat_lsfg_hook_preflight, 1u, __ATOMIC_RELAXED);
         }
-        if (!vo_ready) { preflight |= 1u << 8; }
-        if (preflight != 0u) {
-            if (is_lsfg) {
-                __atomic_fetch_add(&p->stat_lsfg_hook_preflight, 1u, __ATOMIC_RELAXED);
-            }
-            /* Inline insertion has already established that the present DCB
-             * is too small. Request the staging ring here as well as in the
-             * verified-probe path, or GTA can remain stuck in real-only mode
-             * when that earlier SubmitDcb probe never matched. */
-            if (!vo_ready && !__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE) &&
-                !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&p->rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
-            }
-            {
-                const uint32_t diag_i = __atomic_fetch_add(&g_rt_append_preflight_logs, 1u,
-                                                            __ATOMIC_RELAXED);
-                if (diag_i < 8u) {
-                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                                   "rt_append_preflight: n=%u bits=0x%x flight=%llu max=%llu prev=%d buf=%d slot=%d flush=%u label=%u reconfig=%u ready=%u",
-                                   (unsigned)(diag_i + 1u), (unsigned)preflight,
-                                   (unsigned long long)in_flight,
-                                   (unsigned long long)max_in_flight, (int)prev_idx,
-                                   (int)buf_idx, (int)cur_slot, (unsigned)(flush_pkt != NULL),
-                                   (unsigned)(p->cfg.gpu_label_va != 0u),
-                                   (unsigned)__atomic_load_n(&p->reconfig_in_progress,
-                                                             __ATOMIC_RELAXED),
-                                   (unsigned)vo_ready);
-                }
-            }
-            return 0;
+        /* Inline insertion already established that the present DCB is too
+         * small. Request the staging ring here too, or GTA can remain in
+         * real-only mode when the earlier SubmitDcb probe never matched. */
+        if (!__atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&p->rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
         }
+        return 0;
     }
 
     /* Require a GPU-retired WB_ONION staging slot so CP never reads overwritten PM4 */
