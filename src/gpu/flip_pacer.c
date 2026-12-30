@@ -5629,13 +5629,13 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     }
 
     /* Small-DCB handling (e.g. Cyberpunk 2077 room=120 vs n=2361 dwords):
-     * 1. First run a bounded 1..4 frame read-only passthrough probe to confirm the present DCB
+     * 1. Run a bounded 1..4 frame read-only passthrough probe to confirm the present DCB
      *    passes through our render-thread SubmitDcb/SubmitMultiDcbs hook (ZERO hijack/slowdown!).
      * 2. Once verified & WB_ONION staging slots are ready, stage swap_fg + closing
      *    RELEASE_MEM into a top-level IB1 appended on the exact same render thread immediately
      *    after the game's present DCB (zero cross-thread race, 100% B8-safe!).
-     * 3. If the probe never observes the present DCB (or DMEM/submit fails), stay in permanent
-     *    fail-closed orig_fn passthrough (full native FPS, ZERO 40 FPS regression!). */
+     * 3. A submit/DMEM failure stays permanently fail-closed. A probe address miss is retried
+     *    after 120 small-DCB passthroughs because AGC can rotate the present packet allocation. */
     if (swap_mode &&
         __atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) &&
         p->ops.agc_cb_nop != NULL) {
@@ -5777,6 +5777,21 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
                     st_app = 0u;
                 }
+                /* A probe miss is not proof that the render-thread append path is unusable:
+                 * the SetFlip cursor and submitted DCB can come from different rotating
+                 * allocations. Retry occasionally while staying in native passthrough.
+                 * Keep state 3 reserved for actual allocation/submit failures. */
+                if (can_append && st_app == 6u && p->consec_small_dcb_rejects >= 120u) {
+                    uint8_t expected = 6u;
+                    __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+                    if (__atomic_compare_exchange_n(&p->rt_append_state, &expected, 0u, 0,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        p->consec_small_dcb_rejects = 0u;
+                        st_app = 0u;
+                    }
+                }
                 if (can_append && (st_app == 0u || st_app == 1u)) {
                     if (__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u) {
                         const uint64_t probe_before = (uint64_t)(uintptr_t)cb_chk->up;
@@ -5833,10 +5848,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                             return native_packet;
                         }
                     }
-                    __atomic_store_n(&p->rt_append_state, pbz_x2 ? 4u : 3u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&p->rt_append_state,
+                                     pbz_x2 ? 4u : ((p->cfg.pbz_base || p->cfg.pbz_pro) ? 3u : 6u),
+                                     __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_need_bufs, 0u, __ATOMIC_RELEASE);
-                    st_app = 3u;
+                    st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
                 }
 
                 if (can_append && st_app == 2u) {
