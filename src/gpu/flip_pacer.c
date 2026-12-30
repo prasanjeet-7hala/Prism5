@@ -5579,14 +5579,22 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         __atomic_store_n(&p->last_handle, handle, __ATOMIC_RELEASE);
     }
 
-    /* A PBZ probe is valid only until the next present. Do not match
-     * unrelated work if the game reuses an unsubmitted packet address. */
-    if (((p->cfg.pbz_base && __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2) ||
-         (p->cfg.pbz_pro && __atomic_exchange_n(&p->pbz_last_probe_late, 0u, __ATOMIC_ACQ_REL))) &&
-        pacer_pbz_empty_fg_eligible(p) &&
-        __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
-        __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+    /* An empty-head x2 probe is valid only until the next present. Do not
+     * match unrelated work if the game reuses an unsubmitted packet address. */
+    {
+        const int gta_lsfg_x2 = p->cfg.gta_vi_base &&
+            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+            __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+        if (((p->cfg.pbz_base &&
+              __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2) ||
+             gta_lsfg_x2 ||
+             (p->cfg.pbz_pro &&
+              __atomic_exchange_n(&p->pbz_last_probe_late, 0u, __ATOMIC_ACQ_REL))) &&
+            (pacer_pbz_empty_fg_eligible(p) || gta_lsfg_x2) &&
+            __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
+            __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+        }
     }
 
     /* Optional read-only DCB Auto-Probe fallback BEFORE passthrough & BEFORE swap_fg injection
@@ -5719,12 +5727,16 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
 
                 const int pbz_x2 = p->cfg.pbz_base && pacer_pbz_empty_fg_eligible(p) &&
                     __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
-                /* A later PBZ present can reuse the same allocation with its
-                 * cursor reset. A submit covering the old address no longer
-                 * verifies that packet. Ignore unrelated allocations. */
-                if (!pbz_x2 && (p->cfg.pbz_pro || p->cfg.pbz_base) &&
+                const int gta_lsfg_x2 = p->cfg.gta_vi_base &&
+                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+                    __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+                const int append_x2_probe = pbz_x2 || gta_lsfg_x2;
+                /* A later present can reuse the same allocation with its cursor
+                 * reset. A submit covering the old address no longer verifies
+                 * that packet. Ignore unrelated allocations. */
+                if (!pbz_x2 && (p->cfg.pbz_pro || p->cfg.pbz_base || gta_lsfg_x2) &&
                     st_app == 1u && rcode == 4u && !cb_chk->up && cb_chk->bottom &&
-                    pacer_pbz_empty_fg_eligible(p)) {
+                    (pacer_pbz_empty_fg_eligible(p) || gta_lsfg_x2)) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t probe = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
@@ -5744,12 +5756,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         }
                     }
                 }
-                /* A reset in the same PBZ allocation also invalidates a staged
+                /* A reset in the same allocation also invalidates a staged
                  * flush that SubmitDcb has not claimed yet. A later submission
                  * covering the reused address must not run the old FG block. */
-                if ((p->cfg.pbz_base || p->cfg.pbz_pro) && st_app == 2u &&
+                if ((p->cfg.pbz_base || p->cfg.pbz_pro || gta_lsfg_x2) && st_app == 2u &&
                     rcode == 4u && !cb_chk->up && cb_chk->bottom &&
-                    pacer_pbz_empty_fg_eligible(p)) {
+                    (pacer_pbz_empty_fg_eligible(p) || gta_lsfg_x2)) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t match = __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE);
@@ -5757,9 +5769,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         pacer_cancel_unclaimed_rt_append(p);
                     }
                 }
-                /* A missing head separates menu and gameplay batches. Discard only
+                /* A missing head separates present batches. Discard only
                  * unverified probes. Never retry a failed allocation or submission. */
-                if (pbz_x2 && st_app == 1u &&
+                if (append_x2_probe && st_app == 1u &&
                     __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) >= 4u &&
                     (rcode == 4u || (can_append &&
                      __atomic_load_n(&p->pbz_last_probe_late, __ATOMIC_ACQUIRE)))) {
@@ -5770,7 +5782,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                     st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
                 }
-                if (pbz_x2 && ((rcode == 4u && st_app == 4u) || (can_append && st_app == 5u))) {
+                if (append_x2_probe &&
+                    ((rcode == 4u && (st_app == 4u || st_app == 5u)) ||
+                     (can_append && st_app == 5u))) {
                     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
@@ -5781,7 +5795,8 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                  * the SetFlip cursor and submitted DCB can come from different rotating
                  * allocations. Retry occasionally while staying in native passthrough.
                  * Keep state 3 reserved for actual allocation/submit failures. */
-                if (can_append && st_app == 6u && p->consec_small_dcb_rejects >= 120u) {
+                if ((can_append || (gta_lsfg_x2 && rcode == 4u)) && st_app == 6u &&
+                    p->consec_small_dcb_rejects >= 120u) {
                     uint8_t expected = 6u;
                     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
@@ -5795,7 +5810,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 if (can_append && (st_app == 0u || st_app == 1u)) {
                     if (__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u) {
                         const uint64_t probe_before = (uint64_t)(uintptr_t)cb_chk->up;
-                        if (p->cfg.pbz_base || p->cfg.pbz_pro) {
+                        if (p->cfg.pbz_base || p->cfg.pbz_pro || p->cfg.gta_vi_base) {
                             __atomic_store_n(&p->pbz_probe_generation, __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                         }
                         __atomic_store_n(&p->rt_append_probe_va, probe_before, __ATOMIC_RELEASE);
@@ -5849,7 +5864,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         }
                     }
                     __atomic_store_n(&p->rt_append_state,
-                                     pbz_x2 ? 4u : ((p->cfg.pbz_base || p->cfg.pbz_pro) ? 3u : 6u),
+                                      append_x2_probe ? 4u : ((p->cfg.pbz_base || p->cfg.pbz_pro) ? 3u : 6u),
                                      __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_need_bufs, 0u, __ATOMIC_RELEASE);
@@ -5917,15 +5932,15 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     pacer_record_flip_order(p, buf_idx, prev_idx);
                     __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
                     __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
-                    /* PBZ can reach SetFlip before a usable write cursor exists.
-                     * Observe only the packet returned by the native call. Never
-                     * reserve space in a missing head or present this frame twice. */
+                    /* PBZ and GTA can reach SetFlip before a usable write cursor
+                     * exists. Observe only the packet returned by the native call.
+                     * Never reserve space in a missing head or present this frame twice. */
                     /* Pro can also start with no cursor at all. Only bootstrap
                      * an empty probe, retaining the existing Pro retry policy. */
                     const int pro_first = p->cfg.pbz_pro && st_app == 0u &&
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) == 0u &&
                         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3;
-                    if ((pbz_x2 || pro_first) && rcode == 4u && st_app <= 1u && orig_fn &&
+                    if ((append_x2_probe || pro_first) && rcode == 4u && st_app <= 1u && orig_fn &&
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u && p->ops.dmem_alloc &&
                         (!cb_chk->bottom || !cb_chk->up || !cb_chk->down) &&
                         (uint64_t)(min_w + 17u) * sizeof(uint32_t) <= pacer_vo_submit_need_bytes(p)) {
@@ -5937,7 +5952,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         if (owner != __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) ||
                             __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) ||
                             !__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) ||
-                            !pacer_pbz_empty_fg_eligible(p) ||
+                            (!pacer_pbz_empty_fg_eligible(p) && !gta_lsfg_x2) ||
                             mult_before != __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE)) {
                             pacer_lsfg_retire_claim(p, lsfg_gen);
                             return packet;
@@ -7372,7 +7387,7 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
         /* Only accept a probe address inside this submitted DCB. The end is
          * exclusive; an exact one-past-end cursor can belong to later work. */
         if (probe_va >= dcb_va && probe_va < dcb_end) {
-            if ((p->cfg.pbz_base || p->cfg.pbz_pro) &&
+            if ((p->cfg.pbz_base || p->cfg.pbz_pro || p->cfg.gta_vi_base) &&
                 (__atomic_load_n(&p->pbz_probe_generation, __ATOMIC_ACQUIRE) !=
                      __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) ||
                  __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE))) {
