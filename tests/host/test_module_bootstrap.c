@@ -5399,6 +5399,10 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     opti_flip_pacer_get_stats(&pacer, &fst);
     assert(fst.fg_flips_presented == 1u);
     assert(fst.flip_fg_injected == 1u);
+    if (gta_delayed_probe) {
+        /* The remaining assertions cover the Wukong idle and append-failure paths. */
+        goto cleanup_rt_append;
+    }
 
     /* Both clocks must expire. A stalled status must not mutate the queue. */
     {
