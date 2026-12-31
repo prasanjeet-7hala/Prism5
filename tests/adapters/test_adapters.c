@@ -1591,6 +1591,7 @@ static OPTI_TEST_NOINLINE void test_fsr_abi_and_live_trampoline(void) {
         uint8_t *page = (uint8_t *)mmap(NULL, pg, PROT_READ | PROT_WRITE,
                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         uint8_t *fn;
+        uint8_t *fn_short;
         int64_t  d;
         int32_t  disp32;
         assert(page != MAP_FAILED);
@@ -1608,6 +1609,11 @@ static OPTI_TEST_NOINLINE void test_fsr_abi_and_live_trampoline(void) {
         fn[7]  = 0xF8u; /* add eax, edi */
         memset(fn + 8u, 0x90, 16u);
         fn[24] = 0xC3u; /* ret */
+        fn_short = page + 0x200u;
+        fn_short[0] = 0x89u;
+        fn_short[1] = 0xF8u; /* mov eax, edi */
+        memset(fn_short + 2u, 0x90, 3u);
+        fn_short[5] = 0xC3u; /* ret immediately after the 5-byte patch window */
         assert(mprotect(page, pg, PROT_READ | PROT_EXEC) == 0);
         __builtin___clear_cache((char *)fn, (char *)fn + 32);
 
@@ -1637,6 +1643,36 @@ static OPTI_TEST_NOINLINE void test_fsr_abi_and_live_trampoline(void) {
         assert(opti_trampoline_uninstall(&g_live_tramp_info) == 0);
         assert(call_live_code((uint64_t)(uintptr_t)fn, 7) == 49);
         assert(g_live_hook_hits == 2);
+
+        /* A far hook must still fit short entrypoints through a nearby relay. */
+        opti_trampoline_init(&g_live_tramp_info);
+        assert(opti_trampoline_install_near_bridge((uint64_t)(uintptr_t)fn,
+                                                   (uint64_t)(uintptr_t)&live_x86_detour,
+                                                   &g_live_tramp_info) == 0);
+        assert((g_live_tramp_info.flags & (uint32_t)OPTI_TRAMP_FLAG_INSTALLED) != 0u);
+        assert((g_live_tramp_info.flags & (uint32_t)OPTI_TRAMP_FLAG_REL32_JMP) != 0u);
+        g_live_hook_hits    = 0;
+        g_live_hook_enabled = 1;
+        assert(call_live_code((uint64_t)(uintptr_t)fn, 7) == 1049);
+        assert(g_live_hook_hits == 1);
+        assert(opti_trampoline_uninstall(&g_live_tramp_info) == 0);
+        assert(call_live_code((uint64_t)(uintptr_t)fn, 7) == 49);
+        assert(g_live_hook_hits == 1);
+
+        /* The relay can hook a minimal 5-byte prologue without stealing its RET. */
+        assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 7);
+        opti_trampoline_init(&g_live_tramp_info);
+        assert(opti_trampoline_install_near_bridge((uint64_t)(uintptr_t)fn_short,
+                                                   (uint64_t)(uintptr_t)&live_x86_detour,
+                                                   &g_live_tramp_info) == 0);
+        assert(g_live_tramp_info.stolen_len == 5u);
+        assert((g_live_tramp_info.flags & (uint32_t)OPTI_TRAMP_FLAG_REL32_JMP) != 0u);
+        g_live_hook_hits = 0;
+        assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 1007);
+        assert(g_live_hook_hits == 1);
+        assert(opti_trampoline_uninstall(&g_live_tramp_info) == 0);
+        assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 7);
+        assert(g_live_hook_hits == 1);
         (void)munmap(page, pg);
     }
 #endif

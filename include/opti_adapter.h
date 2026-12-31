@@ -451,6 +451,10 @@ int opti_trampoline_build(uint64_t            target_addr,
 int opti_trampoline_install(uint64_t            target_addr,
                             uint64_t            detour_addr,
                             OptiTrampolineInfo *info_out);
+/* Install through a nearby relay so distant hooks still need only a 5-byte target patch. */
+int opti_trampoline_install_near_bridge(uint64_t            target_addr,
+                                        uint64_t            detour_addr,
+                                        OptiTrampolineInfo *info_out);
 int opti_trampoline_uninstall(OptiTrampolineInfo *info);
 
 /* =========================================================================

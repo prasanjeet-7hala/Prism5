@@ -1003,14 +1003,18 @@ static int opti_patch_code_bytes(uint64_t       addr,
     return 0;
 }
 
-int opti_trampoline_install(uint64_t            target_addr,
-                            uint64_t            detour_addr,
-                            OptiTrampolineInfo *info_out) {
+static int opti_trampoline_install_impl(uint64_t            target_addr,
+                                        uint64_t            detour_addr,
+                                        OptiTrampolineInfo *info_out,
+                                        int                 use_near_bridge) {
     uint8_t            target_copy[OPTI_TRAMPOLINE_MAX_STOLEN];
     size_t             avail_bytes;
     size_t             alloc_size = (size_t)OPTI_TRAMP_PAGE_SIZE;
     void              *stub_mem   = NULL;
     uint8_t           *stub_entry = NULL;
+    uint64_t           build_detour_addr;
+    int32_t            bridge_rel32 = 0;
+    int                bridge_ready = 0;
     OptiTrampolineInfo built;
 
     if (!info_out || target_addr == 0u || detour_addr == 0u) {
@@ -1046,12 +1050,35 @@ int opti_trampoline_install(uint64_t            target_addr,
      */
     stub_entry = (uint8_t *)stub_mem + OPTI_TRAMP_STUB_LEAD;
 
+    /*
+     * A system-library entrypoint and the injected Prism module can be more
+     * than 2 GiB apart. The direct absolute detour then needs 14 bytes at the
+     * target, which many AGC export prologues do not have. Reuse the 16-byte
+     * lead-in before the original-code stub as a nearby absolute jump relay;
+     * the target only needs a 5-byte E9 to that relay.
+     */
+    build_detour_addr = detour_addr;
+    if (use_near_bridge &&
+        opti_rel32_delta(target_addr + 5ull, (uint64_t)(uintptr_t)stub_mem,
+                         &bridge_rel32) == 0) {
+        size_t bridge_pos = 0u;
+        if (opti_emit_abs64_jmp((uint8_t *)stub_mem, OPTI_TRAMP_STUB_LEAD,
+                                &bridge_pos, detour_addr) == 0) {
+            build_detour_addr = (uint64_t)(uintptr_t)stub_mem;
+            bridge_ready = 1;
+        }
+    }
+
     if (opti_trampoline_build(target_addr, target_copy, avail_bytes,
-                              detour_addr, (uint64_t)(uintptr_t)stub_entry,
+                              build_detour_addr, (uint64_t)(uintptr_t)stub_entry,
                               stub_entry, OPTI_TRAMPOLINE_STUB_SIZE,
                               &built) != 0) {
         (void)munmap(stub_mem, alloc_size);
         return -1;
+    }
+
+    if (bridge_ready) {
+        built.detour_addr = detour_addr;
     }
 
     built.stub_alloc_size = (uint32_t)alloc_size;
@@ -1062,7 +1089,8 @@ int opti_trampoline_install(uint64_t            target_addr,
         (void)munmap(stub_mem, alloc_size);
         return -1;
     }
-    __builtin___clear_cache((char *)stub_entry, (char *)stub_entry + built.stub_len);
+    __builtin___clear_cache((char *)stub_mem,
+                            (char *)stub_entry + built.stub_len);
 #else
     built.flags |= (uint32_t)OPTI_TRAMP_FLAG_HOST_DRYRUN;
 #endif
@@ -1085,6 +1113,18 @@ int opti_trampoline_install(uint64_t            target_addr,
                      built.flags | (uint32_t)OPTI_TRAMP_FLAG_INSTALLED,
                      __ATOMIC_RELEASE);
     return 0;
+}
+
+int opti_trampoline_install(uint64_t            target_addr,
+                            uint64_t            detour_addr,
+                            OptiTrampolineInfo *info_out) {
+    return opti_trampoline_install_impl(target_addr, detour_addr, info_out, 0);
+}
+
+int opti_trampoline_install_near_bridge(uint64_t            target_addr,
+                                        uint64_t            detour_addr,
+                                        OptiTrampolineInfo *info_out) {
+    return opti_trampoline_install_impl(target_addr, detour_addr, info_out, 1);
 }
 
 int opti_trampoline_restore_target(OptiTrampolineInfo *info) {

@@ -11603,9 +11603,10 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
         const uint64_t submit_target = opti_probe_follow_submit_dcb_thunks(ctx->agc_submit_dcb_fn_va);
         g_probe_state.submit_entry_target_va = ctx->agc_submit_dcb_fn_va;
         if (submit_target != 0u &&
-            opti_trampoline_install(submit_target,
-                                    (uint64_t)(uintptr_t)&opti_probe_submit_dcb_entry_hook,
-                                    &g_probe_state.submit_entry_trampoline) == 0) {
+            opti_trampoline_install_near_bridge(
+                submit_target,
+                (uint64_t)(uintptr_t)&opti_probe_submit_dcb_entry_hook,
+                &g_probe_state.submit_entry_trampoline) == 0) {
             g_probe_state.submit_entry_hooked = 1;
         } else {
             g_probe_state.submit_entry_target_va = 0u;
