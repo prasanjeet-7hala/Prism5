@@ -1673,6 +1673,21 @@ static OPTI_TEST_NOINLINE void test_fsr_abi_and_live_trampoline(void) {
         assert(opti_trampoline_uninstall(&g_live_tramp_info) == 0);
         assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 7);
         assert(g_live_hook_hits == 1);
+
+        /* PS5 system PRX text can be execute-only; inspect and patch it safely. */
+        assert(mprotect(page, pg, PROT_EXEC) == 0);
+        assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 7);
+        opti_trampoline_init(&g_live_tramp_info);
+        assert(opti_trampoline_install_near_bridge((uint64_t)(uintptr_t)fn_short,
+                                                   (uint64_t)(uintptr_t)&live_x86_detour,
+                                                   &g_live_tramp_info) == 0);
+        assert(g_live_tramp_info.stolen_len == 5u);
+        g_live_hook_hits = 0;
+        assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 1007);
+        assert(g_live_hook_hits == 1);
+        assert(opti_trampoline_uninstall(&g_live_tramp_info) == 0);
+        assert(call_live_code((uint64_t)(uintptr_t)fn_short, 7) == 7);
+        assert(g_live_hook_hits == 1);
         (void)munmap(page, pg);
     }
 #endif

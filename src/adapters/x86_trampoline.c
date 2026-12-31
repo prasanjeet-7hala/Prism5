@@ -900,7 +900,8 @@ static void *opti_alloc_trampoline_page(uint64_t near_addr, size_t alloc_size) {
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
-static int opti_linux_query_prot(uint64_t addr, int *prot_out) {
+static int opti_linux_query_vma(uint64_t addr, uint64_t *start_out,
+                                uint64_t *end_out, int *prot_out) {
     FILE *f = fopen("/proc/self/maps", "r");
     char  line[256];
     if (!f) {
@@ -916,6 +917,8 @@ static int opti_linux_query_prot(uint64_t addr, int *prot_out) {
             if (perms[1] == 'w') { p |= PROT_WRITE; }
             if (perms[2] == 'x') { p |= PROT_EXEC; }
             fclose(f);
+            if (start_out) { *start_out = (uint64_t)lo; }
+            if (end_out) { *end_out = (uint64_t)hi; }
             *prot_out = p;
             return 0;
         }
@@ -923,7 +926,139 @@ static int opti_linux_query_prot(uint64_t addr, int *prot_out) {
     fclose(f);
     return -1;
 }
+
+static int opti_linux_query_prot(uint64_t addr, int *prot_out) {
+    return opti_linux_query_vma(addr, NULL, NULL, prot_out);
+}
 #endif
+
+/*
+ * Read an entry prologue even when the PS5 maps system PRX text execute-only.
+ * The permission lift is read-only and lasts only for the bounded copy; the
+ * original CPU permissions are restored before returning.
+ */
+int opti_trampoline_read_code_bytes(uint64_t addr, uint8_t *dst,
+                                    size_t max_len, size_t *read_len_out) {
+    size_t avail = 0u;
+
+    if (read_len_out) {
+        *read_len_out = 0u;
+    }
+    if (!dst || max_len == 0u || addr == 0u) {
+        return -1;
+    }
+
+#ifdef __PROSPERO__
+    {
+        void    *vma_start = NULL;
+        void    *vma_end = NULL;
+        uint32_t raw_prot = 0u;
+        int      prot;
+        uint64_t end;
+        uint64_t page_mask = OPTI_TRAMP_PAGE_SIZE - 1ull;
+        uint64_t page;
+        uint64_t range_end;
+        size_t   span;
+        int      restore_rc;
+
+        if (!sceKernelQueryMemoryProtection ||
+            sceKernelQueryMemoryProtection((void *)(uintptr_t)addr,
+                                           &vma_start, &vma_end, &raw_prot) != 0 ||
+            (uint64_t)(uintptr_t)vma_start > addr ||
+            (uint64_t)(uintptr_t)vma_end <= addr) {
+            return -1;
+        }
+        end = (uint64_t)(uintptr_t)vma_end;
+        avail = (size_t)(end - addr);
+        if (avail > max_len) {
+            avail = max_len;
+        }
+        prot = (int)(raw_prot & 7u);
+        if (avail == 0u || (prot & PROT_EXEC) == 0) {
+            return -1;
+        }
+        if ((prot & PROT_READ) != 0) {
+            memcpy(dst, (const void *)(uintptr_t)addr, avail);
+            if (read_len_out) { *read_len_out = avail; }
+            return 0;
+        }
+
+        page = addr & ~page_mask;
+        range_end = (addr + (uint64_t)avail + page_mask) & ~page_mask;
+        if (range_end < addr) {
+            return -1;
+        }
+        span = (size_t)(range_end - page);
+        if (mprotect((void *)(uintptr_t)page, span, prot | PROT_READ) != 0) {
+            return -1;
+        }
+        memcpy(dst, (const void *)(uintptr_t)addr, avail);
+        restore_rc = mprotect((void *)(uintptr_t)page, span, prot);
+        opti_mem_vma_cache_invalidate();
+        if (restore_rc != 0) {
+            return -1;
+        }
+    }
+#elif defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+    {
+        uint64_t vma_start = 0u;
+        uint64_t vma_end = 0u;
+        uint64_t page_size;
+        uint64_t page_mask;
+        uint64_t page;
+        uint64_t range_end;
+        size_t   span;
+        int      prot = 0;
+        int      restore_rc;
+        long     psz_l = sysconf(_SC_PAGESIZE);
+
+        if (opti_linux_query_vma(addr, &vma_start, &vma_end, &prot) != 0 ||
+            vma_start > addr || vma_end <= addr) {
+            return -1;
+        }
+        avail = (size_t)(vma_end - addr);
+        if (avail > max_len) {
+            avail = max_len;
+        }
+        if (avail == 0u || (prot & PROT_EXEC) == 0) {
+            return -1;
+        }
+        if ((prot & PROT_READ) != 0) {
+            memcpy(dst, (const void *)(uintptr_t)addr, avail);
+            if (read_len_out) { *read_len_out = avail; }
+            return 0;
+        }
+
+        page_size = (psz_l > 0) ? (uint64_t)psz_l : OPTI_TRAMP_PAGE_SIZE;
+        page_mask = page_size - 1ull;
+        page = addr & ~page_mask;
+        range_end = (addr + (uint64_t)avail + page_mask) & ~page_mask;
+        if (range_end < addr) {
+            return -1;
+        }
+        span = (size_t)(range_end - page);
+        if (mprotect((void *)(uintptr_t)page, span, prot | PROT_READ) != 0) {
+            return -1;
+        }
+        memcpy(dst, (const void *)(uintptr_t)addr, avail);
+        restore_rc = mprotect((void *)(uintptr_t)page, span, prot);
+        opti_mem_vma_cache_invalidate();
+        if (restore_rc != 0) {
+            return -1;
+        }
+    }
+#else
+    avail = opti_mem_readable_span(addr, max_len);
+    if (avail == 0u || opti_mem_read_safe(addr, dst, avail) != 0) {
+        return -1;
+    }
+#endif
+
+    if (read_len_out) {
+        *read_len_out = avail;
+    }
+    return 0;
+}
 
 static int opti_patch_code_bytes(uint64_t       addr,
                                  const uint8_t *expected,
@@ -934,12 +1069,6 @@ static int opti_patch_code_bytes(uint64_t       addr,
 
     if (!expected || !patch || len == 0u || len > OPTI_TRAMPOLINE_MAX_STOLEN) {
         return -1;
-    }
-    if (opti_mem_read_safe(addr, cur, len) != 0) {
-        return -1;
-    }
-    if (memcmp(cur, expected, len) != 0) {
-        return -2; /* Strict byte verification failed */
     }
 
 #ifdef __PROSPERO__
@@ -961,10 +1090,19 @@ static int opti_patch_code_bytes(uint64_t       addr,
         if (mprotect((void *)(uintptr_t)page, span, cpu_prot | PROT_READ | PROT_WRITE) != 0) {
             return -1;
         }
+        memcpy(cur, (const void *)(uintptr_t)addr, len);
+        if (memcmp(cur, expected, len) != 0) {
+            (void)mprotect((void *)(uintptr_t)page, span, cpu_prot);
+            opti_mem_vma_cache_invalidate();
+            return -2; /* Strict byte verification failed */
+        }
         memcpy((void *)(uintptr_t)addr, patch, len);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + len));
+        memcpy(rb, (const void *)(uintptr_t)addr, len);
         (void)mprotect((void *)(uintptr_t)page, span, cpu_prot);
+        opti_mem_vma_cache_invalidate();
+        return memcmp(rb, patch, len) == 0 ? 0 : -1;
     }
 #elif defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
     {
@@ -975,24 +1113,47 @@ static int opti_patch_code_bytes(uint64_t       addr,
         size_t   span      = (size_t)(((addr + (uint64_t)len + page_mask) & ~page_mask) - page);
         int      orig_prot = PROT_READ | PROT_WRITE;
         int      need_lift = 0;
-        if (opti_linux_query_prot(addr, &orig_prot) == 0 &&
-            (orig_prot & PROT_WRITE) == 0) {
+        const int have_prot = opti_linux_query_prot(addr, &orig_prot) == 0;
+        if (have_prot && (orig_prot & (PROT_READ | PROT_WRITE)) !=
+                             (PROT_READ | PROT_WRITE)) {
             need_lift = 1;
-            if (mprotect((void *)(uintptr_t)page, span, orig_prot | PROT_READ | PROT_WRITE) != 0) {
+            if (mprotect((void *)(uintptr_t)page, span,
+                         orig_prot | PROT_READ | PROT_WRITE) != 0) {
                 return -1;
             }
         }
+        if (have_prot) {
+            memcpy(cur, (const void *)(uintptr_t)addr, len);
+        } else if (opti_mem_read_safe(addr, cur, len) != 0) {
+            return -1;
+        }
+        if (memcmp(cur, expected, len) != 0) {
+            if (need_lift) {
+                (void)mprotect((void *)(uintptr_t)page, span, orig_prot);
+                opti_mem_vma_cache_invalidate();
+            }
+            return -2; /* Strict byte verification failed */
+        }
         memcpy((void *)(uintptr_t)addr, patch, len);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if ((orig_prot & PROT_EXEC) != 0) {
+        if (!have_prot || (orig_prot & PROT_EXEC) != 0) {
             __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + len));
         }
+        memcpy(rb, (const void *)(uintptr_t)addr, len);
         if (need_lift) {
             (void)mprotect((void *)(uintptr_t)page, span, orig_prot);
+            opti_mem_vma_cache_invalidate();
         }
+        return memcmp(rb, patch, len) == 0 ? 0 : -1;
     }
 #else
     /* Non-Linux or non-x86-64 host: dry-run verification on RW synthetic buffers */
+    if (opti_mem_read_safe(addr, cur, len) != 0) {
+        return -1;
+    }
+    if (memcmp(cur, expected, len) != 0) {
+        return -2; /* Strict byte verification failed */
+    }
     memcpy((void *)(uintptr_t)addr, patch, len);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
@@ -1023,8 +1184,9 @@ static int opti_trampoline_install_impl(uint64_t            target_addr,
     opti_trampoline_init(info_out);
 
     /* XOM-safe check: refuse cleanly if target prologue cannot be read */
-    avail_bytes = opti_mem_readable_span(target_addr, sizeof(target_copy));
-    if (avail_bytes < 5u || opti_mem_read_safe(target_addr, target_copy, avail_bytes) != 0) {
+    if (opti_trampoline_read_code_bytes(target_addr, target_copy,
+                                        sizeof(target_copy), &avail_bytes) != 0 ||
+        avail_bytes < 5u) {
         return -1;
     }
 

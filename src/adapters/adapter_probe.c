@@ -10650,8 +10650,8 @@ static uint64_t opti_probe_follow_submit_dcb_thunks(uint64_t target) {
         uint64_t next = 0u;
 
         visited[hop] = target;
-        avail = opti_mem_readable_span(target, sizeof(bytes));
-        if (avail < 5u || opti_mem_read_safe(target, bytes, avail) != 0) {
+        if (opti_trampoline_read_code_bytes(target, bytes, sizeof(bytes), &avail) != 0 ||
+            avail < 5u) {
             break;
         }
 

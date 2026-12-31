@@ -63,6 +63,8 @@ int      opti_mem_read_safe(uint64_t addr, void *dst, size_t len);
 int  opti_mem_write_safe(uint64_t addr, const void *src, size_t len);
 int  opti_mem_write_relro_ptr(uint64_t slot_addr, uint64_t expected_val, uint64_t new_val);
 int  opti_ps5_code_prot_valid(uint32_t prot, int *can_read_out);
+int  opti_trampoline_read_code_bytes(uint64_t addr, uint8_t *dst,
+                                     size_t max_len, size_t *read_len_out);
 void     opti_mem_vma_cache_invalidate(void);
 void     opti_mem_vma_epoch_begin(void);
 void     opti_mem_vma_epoch_end(void);
