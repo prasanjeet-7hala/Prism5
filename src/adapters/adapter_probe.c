@@ -10625,12 +10625,14 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
  * published before the entrypoint is patched, so calls during installation can
  * safely pass through.
  */
+#if defined(OPTI_IN_MODULE) || !defined(__PROSPERO__)
 static int64_t opti_probe_submit_dcb_entry_hook(uint64_t a0, uint64_t a1, uint64_t a2,
                                                 uint64_t a3, uint64_t a4, uint64_t a5) {
     const uint64_t orig_fn = __atomic_load_n(&g_probe_state.submit_entry_trampoline.stub_addr,
                                               __ATOMIC_ACQUIRE);
     return opti_probe_submit_dcb_common(orig_fn, a0, a1, a2, a3, a4, a5);
 }
+#endif
 
 static int64_t opti_probe_agr_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
                                               uint64_t a3, uint64_t a4, uint64_t a5) {
