@@ -116,7 +116,7 @@ typedef int32_t (*OptiPacerReleaseDirectFn)(int64_t, size_t);
 #define OPTI_PACER_LABEL_TIMEOUT   UINT64_C(120000000) /* 120 ms ceiling */
 #define OPTI_PACER_BP_TIMEOUT      UINT64_C(20000000)  /* 20 ms hook back-pressure ceiling */
 #define OPTI_PACER_DRAIN_VBLANKS   120u
-#define OPTI_PACER_RT_APPEND_PENDING_MAX 4u
+#define OPTI_PACER_RT_APPEND_PENDING_MAX 12u
 
 static OptiFlipPacer *volatile g_active_pacer = NULL;
 static volatile uint32_t        g_rt_append_probe_miss_logs;

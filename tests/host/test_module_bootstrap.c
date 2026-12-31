@@ -5463,20 +5463,22 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
                                 queued_words, queued_words + 120};
         const uint64_t staged_match = pacer.rt_append_match_va;
         const uint32_t native_calls = g_mock_vo.orig_calls;
-        /* A later SetFlip on another allocation must not cancel GTA's still
-         * queued staged append. SubmitDcb for the original DCB arrives after it. */
+        /* GTA can defer SubmitDcb well beyond four later presents. A different
+         * live allocation is not evidence that the staged packet was recycled;
+         * retain it until the exact original DCB arrives. */
         assert(staged_match == (uint64_t)(uintptr_t)&dcb_buf[0]);
-        g_vrr_env.now_ns += UINT64_C(34000000);
-        {
-            const uint64_t delayed_ret =
-                opti_flip_pacer_on_agc_set_flip(&pacer, &queued, 9, 1, 1, 4, 0);
+        for (unsigned k = 0u; k < 8u; ++k) {
+            uint64_t delayed_ret;
+            g_vrr_env.now_ns += UINT64_C(34000000);
+            delayed_ret = opti_flip_pacer_on_agc_set_flip(&pacer, &queued, 9, 1, 1,
+                                                           4u + k, 0);
             assert(delayed_ret == (uint64_t)(uintptr_t)&g_mock_vo.fake_pkt_word);
+            assert(pacer.rt_append_state == 2u);
+            assert(pacer.rt_append_active == 1u);
+            assert(pacer.rt_append_match_va == staged_match);
+            assert(pacer.rt_append_pending_presents == k + 1u);
         }
-        assert(g_mock_vo.orig_calls == native_calls + 1u);
-        assert(pacer.rt_append_state == 2u);
-        assert(pacer.rt_append_active == 1u);
-        assert(pacer.rt_append_match_va == staged_match);
-        assert(pacer.rt_append_pending_presents == 1u);
+        assert(g_mock_vo.orig_calls == native_calls + 8u);
     }
 
     /* Same-thread SubmitDcb appends the recorded FG block plus its closing 17w EOP+PFP barrier! */
