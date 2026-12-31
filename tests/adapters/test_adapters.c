@@ -2402,6 +2402,14 @@ static int64_t fake_orig_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     return 0x42;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+/* Exercise the PS5 system-library case where the resolved export is a JMP veneer. */
+__attribute__((naked, noinline))
+static void fake_submit_dcb_entry_thunk(void) {
+    __asm__ volatile("jmp fake_orig_submit_dcb");
+}
+#endif
+
 static int64_t call_submit_dcb_desc(uint64_t got_fn, const OptiProbeAgcSubmitDesc *desc) {
     return ((OptiTestSubmit6Fn)(uintptr_t)got_fn)((uint64_t)(uintptr_t)desc,
                                                   0u, 0u, 0u, 0u, 0u);
@@ -3499,7 +3507,11 @@ static OPTI_TEST_NOINLINE void test_gta_submit_dcb_entrypoint_hook(void) {
     ctx.title_id = "PPSA01547";
     ctx.console_model = (uint32_t)OPTI_CONSOLE_BASE;
     ctx.config = &cfg;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    ctx.agc_submit_dcb_fn_va = (uint64_t)(uintptr_t)&fake_submit_dcb_entry_thunk;
+#else
     ctx.agc_submit_dcb_fn_va = (uint64_t)(uintptr_t)&fake_orig_submit_dcb;
+#endif
 
     opti_adapter_reset_registry();
     opti_adapter_register_builtins();

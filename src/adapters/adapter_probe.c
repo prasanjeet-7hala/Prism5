@@ -10632,6 +10632,113 @@ static int64_t opti_probe_submit_dcb_entry_hook(uint64_t a0, uint64_t a1, uint64
                                               __ATOMIC_ACQUIRE);
     return opti_probe_submit_dcb_common(orig_fn, a0, a1, a2, a3, a4, a5);
 }
+
+/*
+ * System-library exports can resolve to a tiny import/veneer thunk instead of
+ * the implementation body. The general trampoline builder intentionally
+ * refuses to steal across an unconditional jump, so walk only recognized
+ * unconditional entry thunks before installing the process-wide detour.
+ */
+static uint64_t opti_probe_follow_submit_dcb_thunks(uint64_t target) {
+    uint64_t visited[4] = {0u, 0u, 0u, 0u};
+    uint32_t hop;
+
+    for (hop = 0u; hop < 4u && target != 0u; ++hop) {
+        uint8_t  bytes[16];
+        size_t   avail;
+        size_t   off = 0u;
+        uint64_t next = 0u;
+
+        visited[hop] = target;
+        avail = opti_mem_readable_span(target, sizeof(bytes));
+        if (avail < 5u || opti_mem_read_safe(target, bytes, avail) != 0) {
+            break;
+        }
+
+        /* ENDBR64 and harmless entry NOPs commonly precede loader veneers. */
+        if (avail >= 4u && bytes[0] == 0xF3u && bytes[1] == 0x0Fu &&
+            bytes[2] == 0x1Eu && bytes[3] == 0xFAu) {
+            off = 4u;
+        }
+        while (off < avail) {
+            if (bytes[off] == 0x90u) {
+                ++off;
+            } else if (off + 1u < avail && bytes[off] == 0x66u && bytes[off + 1u] == 0x90u) {
+                off += 2u;
+            } else {
+                break;
+            }
+        }
+        while (off < avail && (bytes[off] & 0xF0u) == 0x40u) {
+            ++off; /* REX is ignored by JMP rel32 and JMP [RIP+disp32]. */
+        }
+
+        if (off + 5u <= avail && bytes[off] == 0xE9u) {
+            int32_t rel32;
+            uint64_t pc = target + (uint64_t)off + 5u;
+            memcpy(&rel32, bytes + off + 1u, sizeof(rel32));
+            if (rel32 >= 0) {
+                next = pc + (uint32_t)rel32;
+            } else {
+                const uint64_t delta = (uint64_t)(-(int64_t)rel32);
+                if (pc > delta) {
+                    next = pc - delta;
+                }
+            }
+        } else if (off + 2u <= avail && bytes[off] == 0xEBu) {
+            const int8_t rel8 = (int8_t)bytes[off + 1u];
+            const uint64_t pc = target + (uint64_t)off + 2u;
+            if (rel8 >= 0) {
+                next = pc + (uint8_t)rel8;
+            } else {
+                const uint64_t delta = (uint64_t)(-(int16_t)rel8);
+                if (pc > delta) {
+                    next = pc - delta;
+                }
+            }
+        } else if (off + 6u <= avail && bytes[off] == 0xFFu && bytes[off + 1u] == 0x25u) {
+            int32_t rel32;
+            uint64_t slot;
+            memcpy(&rel32, bytes + off + 2u, sizeof(rel32));
+            {
+                const uint64_t pc = target + (uint64_t)off + 6u;
+                if (rel32 >= 0) {
+                    slot = pc + (uint32_t)rel32;
+                } else {
+                    const uint64_t delta = (uint64_t)(-(int64_t)rel32);
+                    if (pc <= delta) {
+                        break;
+                    }
+                    slot = pc - delta;
+                }
+            }
+            if (opti_mem_read_safe(slot, &next, sizeof(next)) != 0) {
+                break;
+            }
+        } else {
+            break;
+        }
+
+        if (next == 0u || next == target) {
+            break;
+        }
+        {
+            uint32_t vi;
+            int repeated = 0;
+            for (vi = 0u; vi <= hop; ++vi) {
+                if (visited[vi] == next) {
+                    repeated = 1;
+                    break;
+                }
+            }
+            if (repeated) {
+                break;
+            }
+        }
+        target = next;
+    }
+    return target;
+}
 #endif
 
 static int64_t opti_probe_agr_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
@@ -11493,8 +11600,10 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
 
     if (gta_entry_candidate) {
 #if defined(OPTI_IN_MODULE) || !defined(__PROSPERO__)
+        const uint64_t submit_target = opti_probe_follow_submit_dcb_thunks(ctx->agc_submit_dcb_fn_va);
         g_probe_state.submit_entry_target_va = ctx->agc_submit_dcb_fn_va;
-        if (opti_trampoline_install(ctx->agc_submit_dcb_fn_va,
+        if (submit_target != 0u &&
+            opti_trampoline_install(submit_target,
                                     (uint64_t)(uintptr_t)&opti_probe_submit_dcb_entry_hook,
                                     &g_probe_state.submit_entry_trampoline) == 0) {
             g_probe_state.submit_entry_hooked = 1;
