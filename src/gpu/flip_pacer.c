@@ -6232,7 +6232,13 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE);
                 __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
                 p->consec_no_gen_flips = 0u;
-                pacer_drain_before_passthrough(p);
+                /* The worker for the staged append is waiting on the EOP label
+                 * inside that append. The game submits this DCB only after
+                 * SetFlip returns, so draining worker_done here blocks the
+                 * render thread that must issue SubmitDcb and creates a
+                 * render-thread/worker cycle (ending in a label timeout).
+                 * Pass this later present through immediately; the native
+                 * SubmitDcb path can then submit the older staged marker. */
                 pacer_record_flip_order(p, buf_idx, prev_idx);
                 __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);

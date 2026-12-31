@@ -5483,17 +5483,26 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
          * live allocation is not evidence that the staged packet was recycled;
          * retain it until the exact original DCB arrives. */
         assert(staged_match == (uint64_t)(uintptr_t)&dcb_buf[0]);
+        /* A queued append's EOP cannot complete until the game returns from
+         * SetFlip and reaches SubmitDcb. Pretend the worker is live but has
+         * not retired this slot: the next native SetFlip must not block in
+         * pacer_drain_before_passthrough waiting for that worker. */
+        assert(pacer.pub_seq > pacer.worker_done);
+        pacer.worker_spawned = 1u;
         for (unsigned k = 0u; k < 8u; ++k) {
             uint64_t delayed_ret;
             g_vrr_env.now_ns += UINT64_C(34000000);
+            const uint64_t call_ns = g_vrr_env.now_ns;
             delayed_ret = opti_flip_pacer_on_agc_set_flip(&pacer, &queued, 9, 1, 1,
                                                            4u + k, 0);
             assert(delayed_ret == (uint64_t)(uintptr_t)&g_mock_vo.fake_pkt_word);
+            assert(g_vrr_env.now_ns == call_ns);
             assert(pacer.rt_append_state == 2u);
             assert(pacer.rt_append_active == 1u);
             assert(pacer.rt_append_match_va == staged_match);
             assert(pacer.rt_append_pending_presents == k + 1u);
         }
+        pacer.worker_spawned = 0u;
         assert(g_mock_vo.orig_calls == native_calls + 8u);
     }
 
