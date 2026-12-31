@@ -5150,13 +5150,71 @@ static void opti_handle_get_logs(OptiWebUiServer        *srv,
     opti_res_set_sb(res, 200, "application/json; charset=utf-8", &sb);
 }
 
+static void opti_append_frame_trace_json(OptiStrBuf *sb,
+                                         const OptiFrameTraceEntry *events,
+                                         size_t count,
+                                         uint64_t total) {
+    size_t i;
+    const uint64_t overwritten = total > OPTI_FRAME_TRACE_CAPACITY
+        ? total - OPTI_FRAME_TRACE_CAPACITY : 0u;
+
+    opti_sb_appendf(sb, "{\"capacity\":%u,\"total_events\":%llu,\"captured\":%llu,\"overwritten\":%llu,",
+                    (unsigned)OPTI_FRAME_TRACE_CAPACITY,
+                    (unsigned long long)total,
+                    (unsigned long long)count,
+                    (unsigned long long)overwritten);
+    opti_sb_append(sb,
+        "\"legend\":{"
+        "\"setflip\":\"p0=game DCB,p1=flip_arg,p2=r9,code=flip_mode,flags low 8 bits=append state,0x100=enabled,0x200=paused,0x400=lag paused,0x800=GPU fault paused,0x1000=swap FG ready,a=probe count,b=FG multiplier,c=pending presents\","
+        "\"dcb_decision\":\"p0=DCB,p1=CB bottom,p2=CB up,code=reject code,flags bits 1=valid 2=can append 4=GTA LSFG x2 8=append selected,a=room words,b=min words,c=append state\","
+        "\"append_probe\":\"p0=native packet,p1=CB bottom,p2=CB up,code=packet shape valid,flags=append state (bootstrap sample uses bit 1=packet ready and state shifted by 8),a=free words,b=probe count,c=min words\","
+        "\"submit_dcb\":\"p0=submitted DCB,p1=marker,p2=appended IB,code=0 miss 1 probe match 2 append accepted 3 failed,a=DCB words,b=append words,c=append state,flags=sample/failure\","
+        "\"fg_inject\":\"p0=game DCB,p1=flush marker,p2=GPU label VA,code=injection result,flags bits 1=RT append 2=native marker 4=menu bypass 8=previous bypass,inline failure code in bits 8..15 and inline room words capped to 16 bits in bits 16..31,a=generated count,b=LSFG generation low bits,c=GPU label value\","
+        "\"worker_begin\":\"p0=GPU label VA,p1=label value,p2=LSFG generation,code=uses label,flags=worker VideoOut FG path,a=requested generated count,b=FG slot,c=rotation\","
+        "\"worker_label\":\"p0=GPU label VA,p1=label value,p2=LSFG generation,code=label timeout,flags bits 1=waited 2=uses label,a=requested generated count,b=worker VideoOut FG path,c=LSFG generation low bits\","
+        "\"fg_gate\":\"p0=GPU label VA,p1=label value,p2=LSFG generation,code=worker allowed generation,flags bits 1=label timeout 2=catchup skip 4=low latency 8=enabled 16=paused 32=lag paused 64=GPU fault paused 128=menu bypass 256=small DCB standby 512=swap FG ready 1024=reconfiguring,a=requested generated count,b=queue backlog,c=refresh Hz\","
+        "\"generated_submit\":\"p0=GPU label VA,p1=label value,p2=LSFG generation,code=VideoOut return code,flags bit 1=cancelled and upper bits=generated index,a=flip mode,b=flip arg,c=generated count before this submit\","
+        "\"real_submit\":\"p0=GPU label VA,p1=label value,p2=LSFG generation,code=VideoOut return code,flags bits 1=owned scanout 2=game-buffer fallback,a=flip mode,b=flip arg,c=retry limit\","
+        "\"worker_done\":\"p0=GPU label VA,p1=label value,p2=LSFG generation,code=label timeout,a=requested generated count,b=generated submits accepted,c=real submit accepted\","
+        "\"fg_ready\":\"p0=swap generation,p1=LSFG generation,p2=build order generation,code=ready,flags=FG mode,a=multiplier,b=config hash,c=minimum block words\"},\"events\":[");
+    for (i = 0u; i < count; ++i) {
+        const OptiFrameTraceEntry *e = &events[i];
+        if (i != 0u) {
+            opti_sb_append_char(sb, ',');
+        }
+        opti_sb_appendf(sb,
+            "{\"seq\":%llu,\"t_ns\":%llu,\"frame\":%llu,\"queue\":%llu,\"event\":",
+            (unsigned long long)e->event_seq,
+            (unsigned long long)e->time_ns,
+            (unsigned long long)e->frame_seq,
+            (unsigned long long)e->queue_seq);
+        opti_sb_json_str(sb, opti_frame_trace_kind_name(e->kind));
+        opti_sb_appendf(sb,
+            ",\"code\":%d,\"flags\":%u,\"handle\":%d,\"game_buf\":%d,"
+            "\"gen_buf0\":%d,\"gen_buf1\":%d,\"real_buf\":%d,"
+            "\"p0\":\"0x%llx\",\"p1\":\"0x%llx\",\"p2\":\"0x%llx\","
+            "\"a\":%u,\"b\":%u,\"c\":%u}",
+            (int32_t)e->code, (unsigned)e->flags,
+            (int)e->handle, (int)e->game_buf,
+            (int)e->gen_buf0, (int)e->gen_buf1, (int)e->real_buf,
+            (unsigned long long)e->ptr0,
+            (unsigned long long)e->ptr1,
+            (unsigned long long)e->ptr2,
+            (unsigned)e->a, (unsigned)e->b, (unsigned)e->c);
+    }
+    opti_sb_append(sb, "]}");
+}
+
 static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) {
     OptiConfig           cfg;
     OptiRuntimeTelemetry tel;
     OptiProbeResult      probe;
     OptiAutoDiag        *ad    = NULL;
     char               (*lines)[OPTI_LOG_LINE_LEN];
+    OptiFrameTraceEntry *trace = NULL;
     size_t               count = 0u;
+    size_t               trace_count = 0u;
+    uint64_t             trace_total = 0u;
     size_t               i;
     OptiStrBuf           sb;
 
@@ -5165,9 +5223,11 @@ static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) 
     memset(&probe, 0, sizeof(probe));
     ad    = (OptiAutoDiag *)calloc(1u, sizeof(*ad));
     lines = (char (*)[OPTI_LOG_LINE_LEN])calloc(OPTI_LOG_RING_LINES, OPTI_LOG_LINE_LEN);
-    if (!ad || !lines) {
+    trace = (OptiFrameTraceEntry *)calloc(OPTI_FRAME_TRACE_CAPACITY, sizeof(*trace));
+    if (!ad || !lines || !trace) {
         free(ad);
         free(lines);
+        free(trace);
         opti_res_json_error(res, 500, "out of memory");
         return;
     }
@@ -5190,6 +5250,7 @@ static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) 
         if (!cfg_ok || !tel_ok) {
             free(ad);
             free(lines);
+            free(trace);
             opti_res_json_error(res, 503, "Telemetry busy, retry");
             return;
         }
@@ -5200,6 +5261,8 @@ static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) 
             memset(ad, 0, sizeof(*ad));
         }
         count = opti_ipc_log_copy_recent(srv->shm, lines, OPTI_LOG_RING_LINES);
+        trace_count = opti_ipc_frame_trace_copy_recent(&srv->shm->frame_trace, trace,
+                                                       OPTI_FRAME_TRACE_CAPACITY, &trace_total);
     }
 
     opti_sb_init(&sb, 16384u);
@@ -5210,6 +5273,7 @@ static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) 
         opti_sb_free(&sb);
         free(ad);
         free(lines);
+        free(trace);
         opti_res_json_error(res, 503, "Telemetry busy, retry");
         return;
     }
@@ -5223,6 +5287,8 @@ static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) 
     opti_append_backends_array(&sb, srv);
     opti_sb_append(&sb, ",\"auto_diag\":");
     opti_append_auto_diag_json(&sb, ad, tel.active_title_id);
+    opti_sb_append(&sb, ",\"frame_trace\":");
+    opti_append_frame_trace_json(&sb, trace, trace_count, trace_total);
     opti_sb_append(&sb, ",\"logs\":[");
     for (i = 0u; i < count; ++i) {
         if (i > 0u) {
@@ -5233,6 +5299,7 @@ static void opti_handle_get_report(OptiWebUiServer *srv, OptiHttpResponse *res) 
     opti_sb_append(&sb, "]}");
     free(ad);
     free(lines);
+    free(trace);
 
     snprintf(res->extra_headers, sizeof(res->extra_headers),
              "Content-Disposition: attachment; filename=\"prism5-report.json\"\r\n"

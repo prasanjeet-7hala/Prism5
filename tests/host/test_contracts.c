@@ -306,7 +306,7 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             assert(fin.dcb_splice_queue == (uint8_t)OPTI_SPLICE_QUEUE_ACB);
         }
 
-        /* IPC/bootstrap v3 + OptiAutoDiag seqlock + queue-context AGC submit adapter contract. */
+        /* IPC v5/bootstrap v4 + OptiAutoDiag seqlock + queue-context AGC submit adapter contract. */
         assert(strlen(OPTI_BUILD_GIT_SHA) > 0u);
         assert(OPTI_VERSION_MAJOR == 0u && OPTI_VERSION_MINOR == 2u && OPTI_VERSION_PATCH == 0u);
         assert(strcmp(OPTI_VERSION_BASE_STR, "0.2.0-alpha") == 0);
@@ -314,7 +314,7 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
                        strlen(OPTI_VERSION_BASE_STR) + 2u) == 0);
         assert(strstr(OPTI_VERSION_STR, OPTI_BUILD_GIT_SHA) != NULL);
         assert(OPTI_VERSION_STR[strlen(OPTI_VERSION_STR) - 1u] == ')');
-        assert(OPTI_IPC_VERSION == 4u);
+        assert(OPTI_IPC_VERSION == 5u);
         assert(OPTI_BOOTSTRAP_VERSION == 4u);
         assert(OPTI_AUTO_DIAG_MAX_HOOKS == 20u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB == 14u);
@@ -323,6 +323,30 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_COMMAND_BUFFERS == 17u);
         assert(OPTI_DYNHOOK_AGC_AGR_SUBMIT_DCB == 18u);
         assert(OPTI_DYNHOOK_AGC_AGR_SUBMIT_MULTI_DCB == 19u);
+        {
+            OptiFrameTraceRing ring;
+            OptiFrameTraceEntry event;
+            OptiFrameTraceEntry copied[3];
+            uint64_t total = 0u;
+            size_t copied_count;
+            uint32_t i;
+            memset(&ring, 0, sizeof(ring));
+            for (i = 1u; i <= OPTI_FRAME_TRACE_CAPACITY + 3u; ++i) {
+                memset(&event, 0, sizeof(event));
+                event.kind = OPTI_TRACE_SETFLIP;
+                event.frame_seq = i;
+                event.time_ns = (uint64_t)i * 100u;
+                opti_ipc_frame_trace_push(&ring, &event);
+            }
+            copied_count = opti_ipc_frame_trace_copy_recent(&ring, copied, 3u, &total);
+            assert(copied_count == 3u && total == OPTI_FRAME_TRACE_CAPACITY + 3u);
+            assert(copied[0].event_seq == OPTI_FRAME_TRACE_CAPACITY + 1u &&
+                   copied[0].frame_seq == OPTI_FRAME_TRACE_CAPACITY + 1u);
+            assert(copied[2].event_seq == OPTI_FRAME_TRACE_CAPACITY + 3u &&
+                   copied[2].time_ns == (uint64_t)(OPTI_FRAME_TRACE_CAPACITY + 3u) * 100u);
+            assert(strcmp(opti_frame_trace_kind_name(OPTI_TRACE_GEN_SUBMIT),
+                          "generated_submit") == 0);
+        }
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_MISSING), "missing") == 0);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_FOUND_LAZY), "found_lazy") == 0);
         assert(strcmp(opti_dynsec_hook_status_name((uint32_t)OPTI_HOOK_FOUND_BOUND), "found_bound") == 0);

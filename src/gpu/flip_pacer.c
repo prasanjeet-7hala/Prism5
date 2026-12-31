@@ -9,6 +9,7 @@
  */
 
 #include "flip_pacer.h"
+#include "opti_ipc.h"
 #include "ps5vk/ps5vk_opti.h"
 
 #include <stdarg.h>
@@ -408,6 +409,50 @@ static uint64_t pacer_now_ns(const OptiFlipPacer *p) {
         return p->ops.now_ns(p->ops.ctx);
     }
     return 0u;
+}
+
+static int pacer_trace_enabled(const OptiFlipPacer *p) {
+    return p && p->frame_trace && p->cfg.gta_vi_base &&
+        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+}
+
+static void pacer_trace_event(OptiFlipPacer *p, OptiFrameTraceEntry *event) {
+    if (!p || !p->frame_trace || !event) {
+        return;
+    }
+    if (event->time_ns == 0u) {
+        event->time_ns = pacer_now_ns(p);
+    }
+    opti_ipc_frame_trace_push(p->frame_trace, event);
+}
+
+static void pacer_trace_submit_dcb(OptiFlipPacer *p,
+                                   uint64_t frame_seq,
+                                   uint64_t dcb_va,
+                                   uint32_t dcb_words,
+                                   uint64_t marker_va,
+                                   uint64_t append_va,
+                                   uint32_t append_words,
+                                   uint32_t result,
+                                   uint32_t state,
+                                   uint32_t flags) {
+    OptiFrameTraceEntry trace;
+    if (!pacer_trace_enabled(p)) {
+        return;
+    }
+    memset(&trace, 0, sizeof(trace));
+    trace.kind      = OPTI_TRACE_SUBMIT_DCB;
+    trace.frame_seq = frame_seq;
+    trace.ptr0      = dcb_va;
+    trace.ptr1      = marker_va;
+    trace.ptr2      = append_va;
+    trace.code      = result;
+    trace.flags     = flags;
+    trace.a         = dcb_words;
+    trace.b         = append_words;
+    trace.c         = state;
+    pacer_trace_event(p, &trace);
 }
 
 static void pacer_sleep_us(const OptiFlipPacer *p, uint32_t us) {
@@ -3118,6 +3163,9 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
     OptiFlipSlot slot;
     uint64_t     now;
     int          want_gen;
+    uint32_t     trace_gen_presented = 0u;
+    uint32_t     trace_real_presented = 0u;
+    uint32_t     trace_label_timeout = 0u;
 
     if (!p) {
         return 0;
@@ -3184,6 +3232,27 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
     }
 
     pacer_maybe_measure_refresh(p, slot.handle);
+    if (pacer_trace_enabled(p)) {
+        OptiFrameTraceEntry trace;
+        memset(&trace, 0, sizeof(trace));
+        trace.kind      = OPTI_TRACE_WORKER_BEGIN;
+        trace.frame_seq = slot.trace_frame_seq;
+        trace.queue_seq = slot.seq;
+        trace.ptr0      = p->cfg.gpu_label_va;
+        trace.ptr1      = slot.label_val;
+        trace.ptr2      = slot.lsfg_gen;
+        trace.handle    = slot.handle;
+        trace.game_buf  = slot.game_buf_idx;
+        trace.gen_buf0  = slot.gen_buf_idx;
+        trace.gen_buf1  = slot.gen_buf_idx2;
+        trace.real_buf  = slot.real_buf_idx;
+        trace.code      = slot.use_gpu_label;
+        trace.flags     = (uint32_t)slot.vo_submit_fg;
+        trace.a         = slot.gen_count;
+        trace.b         = (uint32_t)slot.vo_fg_cur_slot;
+        trace.c         = slot.vo_fg_rot;
+        pacer_trace_event(p, &trace);
+    }
 
     /* Non-AGC sceVideoOutSubmitFlip games: submit pre-recorded swapchain FG DCB before label wait */
     if (slot.vo_submit_fg == 1u) {
@@ -3208,6 +3277,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
             label_timed_out = pacer_wait_gpu_label_at(p, p->cfg.gpu_label_va,
                                                       slot.label_val, &waited_for_gpu);
         }
+        trace_label_timeout = label_timed_out ? 1u : 0u;
 
         /* Harvest real 100 MHz GPU duration only when the GPU label completed cleanly */
         if (!label_timed_out && slot.fg_ts_slot >= 0) {
@@ -3217,6 +3287,27 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         now = pacer_now_ns(p);
         __atomic_store_n(&p->gpu_done_seq, slot.seq, __ATOMIC_RELEASE);
         opti_antilag_on_gpu_done(&p->antilag, slot.seq, now);
+        if (pacer_trace_enabled(p)) {
+            OptiFrameTraceEntry trace;
+            memset(&trace, 0, sizeof(trace));
+            trace.kind      = OPTI_TRACE_WORKER_LABEL;
+            trace.frame_seq = slot.trace_frame_seq;
+            trace.queue_seq = slot.seq;
+            trace.ptr0      = p->cfg.gpu_label_va;
+            trace.ptr1      = slot.label_val;
+            trace.ptr2      = slot.lsfg_gen;
+            trace.handle    = slot.handle;
+            trace.game_buf  = slot.game_buf_idx;
+            trace.gen_buf0  = slot.gen_buf_idx;
+            trace.gen_buf1  = slot.gen_buf_idx2;
+            trace.real_buf  = slot.real_buf_idx;
+            trace.code      = label_timed_out ? 1u : 0u;
+            trace.flags     = (waited_for_gpu ? 1u : 0u) | (slot.use_gpu_label ? 2u : 0u);
+            trace.a         = slot.gen_count;
+            trace.b         = (uint32_t)slot.vo_submit_fg;
+            trace.c         = (uint32_t)slot.lsfg_gen;
+            pacer_trace_event(p, &trace);
+        }
 
         /* Feedback-free GPU EOP cadence EWMA: measure ONLY true GPU waits (never our own sleeps!) */
         if (!label_timed_out && slot.use_gpu_label && now > 0u) {
@@ -3295,6 +3386,38 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
             uint64_t       t_anchor       = 0u;
             uint64_t       step_ns        = 0u;
             int            pace_120hz     = 0;
+
+            if (pacer_trace_enabled(p)) {
+                OptiFrameTraceEntry trace;
+                memset(&trace, 0, sizeof(trace));
+                trace.kind      = OPTI_TRACE_FG_GATE;
+                trace.frame_seq = slot.trace_frame_seq;
+                trace.queue_seq = slot.seq;
+                trace.ptr0      = p->cfg.gpu_label_va;
+                trace.ptr1      = slot.label_val;
+                trace.ptr2      = slot.lsfg_gen;
+                trace.handle    = slot.handle;
+                trace.game_buf  = slot.game_buf_idx;
+                trace.gen_buf0  = slot.gen_buf_idx;
+                trace.gen_buf1  = slot.gen_buf_idx2;
+                trace.real_buf  = slot.real_buf_idx;
+                trace.code      = want_gen ? 1u : 0u;
+                trace.flags     = (label_timed_out ? 1u : 0u) |
+                                  (catchup_skip ? 2u : 0u) |
+                                  (slot.low_latency ? 4u : 0u) |
+                                  (__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ? 8u : 0u) |
+                                  (__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) ? 16u : 0u) |
+                                  (__atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ? 32u : 0u) |
+                                  (__atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ? 64u : 0u) |
+                                  (__atomic_load_n(&p->menu_bypass_active, __ATOMIC_ACQUIRE) ? 128u : 0u) |
+                                  (__atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE) ? 256u : 0u) |
+                                  (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) ? 512u : 0u) |
+                                  (__atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) ? 1024u : 0u);
+                trace.a         = slot.gen_count;
+                trace.b         = (uint32_t)backlog;
+                trace.c         = hz;
+                pacer_trace_event(p, &trace);
+            }
 
             if (want_gen) {
                 uint32_t       g;
@@ -3448,6 +3571,27 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                         }
                         grc = pacer_submit_flip_retry(p, slot.handle, gbuf,
                                                       safe_flip_mode, fg_arg, 2u, 1, &cancelled);
+                        if (pacer_trace_enabled(p)) {
+                            OptiFrameTraceEntry trace;
+                            memset(&trace, 0, sizeof(trace));
+                            trace.kind      = OPTI_TRACE_GEN_SUBMIT;
+                            trace.frame_seq = slot.trace_frame_seq;
+                            trace.queue_seq = slot.seq;
+                            trace.ptr0      = p->cfg.gpu_label_va;
+                            trace.ptr1      = slot.label_val;
+                            trace.ptr2      = slot.lsfg_gen;
+                            trace.handle    = slot.handle;
+                            trace.game_buf  = slot.game_buf_idx;
+                            trace.gen_buf0  = gbuf;
+                            trace.gen_buf1  = slot.gen_buf_idx2;
+                            trace.real_buf  = slot.real_buf_idx;
+                            trace.code      = (uint32_t)grc;
+                            trace.flags     = (cancelled ? 1u : 0u) | (uint32_t)(g << 1);
+                            trace.a         = (uint32_t)safe_flip_mode;
+                            trace.b         = (uint32_t)fg_arg;
+                            trace.c         = (uint32_t)gen_presented;
+                            pacer_trace_event(p, &trace);
+                        }
                         if (!cancelled && grc == 0) {
                             const uint64_t t_gen = pacer_now_ns(p);
                             if (t_anchor == 0u) {
@@ -3512,24 +3656,71 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 if (real_present_idx != slot.game_buf_idx) {
                     (void)pacer_wait_buf_idle(p, slot.handle, real_present_idx, 0);
                 }
-                if (pacer_submit_flip_retry(p, slot.handle, real_present_idx,
-                                            safe_flip_mode, slot.flip_arg, 30u, 0, NULL) == 0) {
-                    pacer_mark_buf_flipped(p, real_present_idx);
-                    pacer_release_buf_in_use_seq(p, slot.real_buf_idx, slot.seq);
-                    real_ok = 1;
-                } else if (real_present_idx != slot.game_buf_idx) {
-                    pacer_release_buf_in_use_seq(p, slot.real_buf_idx, slot.seq);
-                    if (pacer_submit_flip_retry(p, slot.handle, slot.game_buf_idx,
-                                                safe_flip_mode, slot.flip_arg, 30u, 0, NULL) == 0) {
-                        pacer_mark_buf_flipped(p, slot.game_buf_idx);
-                        real_ok = 1;
+                {
+                    const int32_t real_rc = pacer_submit_flip_retry(
+                        p, slot.handle, real_present_idx, safe_flip_mode, slot.flip_arg, 30u, 0, NULL);
+                    if (pacer_trace_enabled(p)) {
+                        OptiFrameTraceEntry trace;
+                        memset(&trace, 0, sizeof(trace));
+                        trace.kind      = OPTI_TRACE_REAL_SUBMIT;
+                        trace.frame_seq = slot.trace_frame_seq;
+                        trace.queue_seq = slot.seq;
+                        trace.ptr0      = p->cfg.gpu_label_va;
+                        trace.ptr1      = slot.label_val;
+                        trace.ptr2      = slot.lsfg_gen;
+                        trace.handle    = slot.handle;
+                        trace.game_buf  = slot.game_buf_idx;
+                        trace.gen_buf0  = slot.gen_buf_idx;
+                        trace.gen_buf1  = slot.gen_buf_idx2;
+                        trace.real_buf  = real_present_idx;
+                        trace.code      = (uint32_t)real_rc;
+                        trace.flags     = (real_present_idx != slot.game_buf_idx) ? 1u : 0u;
+                        trace.a         = (uint32_t)safe_flip_mode;
+                        trace.b         = (uint32_t)slot.flip_arg;
+                        trace.c         = 30u;
+                        pacer_trace_event(p, &trace);
                     }
-                    if (!__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
-                        const uint64_t ts = pacer_now_ns(p);
-                        __atomic_store_n(&p->lag_paused_since_ns, ts > 0u ? ts : 1u, __ATOMIC_RELEASE);
-                        __atomic_store_n(&p->lag_paused, 1, __ATOMIC_SEQ_CST);
-                        pacer_restore_flip_rate(p);
-                        pacer_set_detail(p, "auto-paused (scanout fallback)");
+                    if (real_rc == 0) {
+                        pacer_mark_buf_flipped(p, real_present_idx);
+                        pacer_release_buf_in_use_seq(p, slot.real_buf_idx, slot.seq);
+                        real_ok = 1;
+                    } else if (real_present_idx != slot.game_buf_idx) {
+                        int32_t fallback_rc;
+                        pacer_release_buf_in_use_seq(p, slot.real_buf_idx, slot.seq);
+                        fallback_rc = pacer_submit_flip_retry(p, slot.handle, slot.game_buf_idx,
+                                                              safe_flip_mode, slot.flip_arg, 30u, 0, NULL);
+                        if (pacer_trace_enabled(p)) {
+                            OptiFrameTraceEntry trace;
+                            memset(&trace, 0, sizeof(trace));
+                            trace.kind      = OPTI_TRACE_REAL_SUBMIT;
+                            trace.frame_seq = slot.trace_frame_seq;
+                            trace.queue_seq = slot.seq;
+                            trace.ptr0      = p->cfg.gpu_label_va;
+                            trace.ptr1      = slot.label_val;
+                            trace.ptr2      = slot.lsfg_gen;
+                            trace.handle    = slot.handle;
+                            trace.game_buf  = slot.game_buf_idx;
+                            trace.gen_buf0  = slot.gen_buf_idx;
+                            trace.gen_buf1  = slot.gen_buf_idx2;
+                            trace.real_buf  = slot.game_buf_idx;
+                            trace.code      = (uint32_t)fallback_rc;
+                            trace.flags     = 2u;
+                            trace.a         = (uint32_t)safe_flip_mode;
+                            trace.b         = (uint32_t)slot.flip_arg;
+                            trace.c         = 30u;
+                            pacer_trace_event(p, &trace);
+                        }
+                        if (fallback_rc == 0) {
+                            pacer_mark_buf_flipped(p, slot.game_buf_idx);
+                            real_ok = 1;
+                        }
+                        if (!__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
+                            const uint64_t ts = pacer_now_ns(p);
+                            __atomic_store_n(&p->lag_paused_since_ns, ts > 0u ? ts : 1u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->lag_paused, 1, __ATOMIC_SEQ_CST);
+                            pacer_restore_flip_rate(p);
+                            pacer_set_detail(p, "auto-paused (scanout fallback)");
+                        }
                     }
                 }
                 if (real_ok) {
@@ -3538,7 +3729,10 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     __atomic_fetch_add(&p->stat_real_presented, 1u, __ATOMIC_RELAXED);
                     pacer_record_fps_sample(p, t_real, gen_presented);
                 }
+                trace_real_presented = real_ok ? 1u : 0u;
             }
+
+            trace_gen_presented = gen_presented;
 
 #ifdef __PROSPERO__
             /* One-shot post-render pixel top-byte HDR10 check if attr80 format header was ambiguous */
@@ -3603,6 +3797,26 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         }
     }
 
+    if (pacer_trace_enabled(p)) {
+        OptiFrameTraceEntry trace;
+        memset(&trace, 0, sizeof(trace));
+        trace.kind      = OPTI_TRACE_WORKER_DONE;
+        trace.frame_seq = slot.trace_frame_seq;
+        trace.queue_seq = slot.seq;
+        trace.ptr0      = p->cfg.gpu_label_va;
+        trace.ptr1      = slot.label_val;
+        trace.ptr2      = slot.lsfg_gen;
+        trace.handle    = slot.handle;
+        trace.game_buf  = slot.game_buf_idx;
+        trace.gen_buf0  = slot.gen_buf_idx;
+        trace.gen_buf1  = slot.gen_buf_idx2;
+        trace.real_buf  = slot.real_buf_idx;
+        trace.code      = trace_label_timeout;
+        trace.a         = slot.gen_count;
+        trace.b         = trace_gen_presented;
+        trace.c         = trace_real_presented;
+        pacer_trace_event(p, &trace);
+    }
     __atomic_store_n(&p->worker_done, slot.seq, __ATOMIC_RELEASE);
     pacer_maybe_recover_lag(p);
     return 1;
@@ -3718,6 +3932,12 @@ int opti_flip_pacer_init(OptiFlipPacer             *p,
         }
     }
     return 0;
+}
+
+void opti_flip_pacer_set_frame_trace(OptiFlipPacer *p, struct OptiFrameTraceRing *trace) {
+    if (p) {
+        p->frame_trace = trace;
+    }
 }
 
 void opti_flip_pacer_shutdown(OptiFlipPacer *p) {
@@ -4580,6 +4800,21 @@ int opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
         __atomic_store_n(&p->swap_fg_ready, ready ? 1u : 0u, __ATOMIC_SEQ_CST);
     }
     pacer_reg_unlock(p);
+    if (pacer_trace_enabled(p)) {
+        OptiFrameTraceEntry trace;
+        memset(&trace, 0, sizeof(trace));
+        trace.kind      = OPTI_TRACE_FG_READY;
+        trace.frame_seq = __atomic_load_n(&p->real_flip_seq, __ATOMIC_ACQUIRE);
+        trace.ptr0      = swap_gen;
+        trace.ptr1      = __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_ACQUIRE);
+        trace.ptr2      = p->swap_fg_built_order_gen;
+        trace.code      = ready ? 1u : 0u;
+        trace.flags     = fg_mode;
+        trace.a         = fg_mult;
+        trace.b         = fg_cfg_hash;
+        trace.c         = __atomic_load_n(&p->swap_fg_min_words, __ATOMIC_ACQUIRE);
+        pacer_trace_event(p, &trace);
+    }
     return 1;
 }
 
@@ -5445,6 +5680,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 __atomic_store_n(&p->rt_append_ib_words, n + 17u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_pending_presents, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_match_va, (uint64_t)(uintptr_t)flush_pkt, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->rt_append_trace_submit_misses, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->diag_fg_fallback_used, 1u, __ATOMIC_RELEASE);
                 pacer_note_fg_reject_rt(p, 1u, n, room_words, cur_slot, prev_idx);
@@ -5595,6 +5831,8 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     uint32_t *pbz_flush = NULL;
     uint32_t  pbz_owner = 0u;
     uint64_t  lsfg_gen = 0u;
+    uint64_t  trace_frame_seq = 0u;
+    uint64_t  trace_time_ns = 0u;
 
     if (!p) {
         return 0u;
@@ -5611,9 +5849,33 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             __atomic_store_n(&p->agc_output, (uint32_t)handle + 1u, __ATOMIC_RELEASE);
         }
     }
-    __atomic_fetch_add(&p->real_flip_seq, 1u, __ATOMIC_ACQ_REL);
+    trace_frame_seq = __atomic_add_fetch(&p->real_flip_seq, 1u, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&p->stat_hooks_seen, 1u, __ATOMIC_RELAXED);
-    pacer_record_hook_fps(p, pacer_now_ns(p));
+    trace_time_ns = pacer_now_ns(p);
+    pacer_record_hook_fps(p, trace_time_ns);
+    if (pacer_trace_enabled(p)) {
+        OptiFrameTraceEntry trace;
+        memset(&trace, 0, sizeof(trace));
+        trace.kind      = OPTI_TRACE_SETFLIP;
+        trace.time_ns   = trace_time_ns;
+        trace.frame_seq = trace_frame_seq;
+        trace.ptr0      = (uint64_t)(uintptr_t)dcb;
+        trace.ptr1      = (uint64_t)flip_arg;
+        trace.ptr2      = r9;
+        trace.handle    = handle;
+        trace.game_buf  = buf_idx;
+        trace.code      = (uint32_t)flip_mode;
+        trace.flags     = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) |
+                          (__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ? 0x100u : 0u) |
+                          (__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) ? 0x200u : 0u) |
+                          (__atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ? 0x400u : 0u) |
+                          (__atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ? 0x800u : 0u) |
+                          (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) ? 0x1000u : 0u);
+        trace.a         = __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED);
+        trace.b         = __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE);
+        trace.c         = __atomic_load_n(&p->rt_append_pending_presents, __ATOMIC_ACQUIRE);
+        pacer_trace_event(p, &trace);
+    }
     if (handle >= 0) {
         __atomic_store_n(&p->last_handle, handle, __ATOMIC_RELEASE);
     }
@@ -5917,6 +6179,8 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_store_n(&p->rt_append_probe_va, probe_before, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_state, 1u, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
+                        __atomic_store_n(&p->rt_append_trace_submit_misses, 0u, __ATOMIC_RELEASE);
                         __atomic_fetch_add(&p->rt_append_probes, 1u, __ATOMIC_RELAXED);
                         __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
                         p->consec_no_gen_flips = 0u;
@@ -5934,9 +6198,28 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                             const uintptr_t up = (uintptr_t)cb_chk->up;
                             const uintptr_t down = (uintptr_t)cb_chk->down;
                             const uintptr_t top = (uintptr_t)cb_chk->top;
-                            if (packet_va != 0u && ((base | up | down | top | packet_va) & 3u) == 0u &&
+                            const int packet_shape_ok = packet_va != 0u &&
+                                ((base | up | down | top | packet_va) & 3u) == 0u &&
                                 base <= packet_va && packet_va < up && up <= down && down <= top &&
-                                top - base <= (1u << 22) &&
+                                top - base <= (1u << 22);
+                            if (pacer_trace_enabled(p)) {
+                                OptiFrameTraceEntry trace;
+                                memset(&trace, 0, sizeof(trace));
+                                trace.kind      = OPTI_TRACE_APPEND_PROBE;
+                                trace.frame_seq = trace_frame_seq;
+                                trace.ptr0      = (uint64_t)packet_va;
+                                trace.ptr1      = (uint64_t)base;
+                                trace.ptr2      = (uint64_t)up;
+                                trace.handle    = handle;
+                                trace.game_buf  = buf_idx;
+                                trace.code      = packet_shape_ok ? 1u : 0u;
+                                trace.flags     = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
+                                trace.a         = (uint32_t)((down >= up) ? ((down - up) / sizeof(uint32_t)) : 0u);
+                                trace.b         = __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED);
+                                trace.c         = min_w;
+                                pacer_trace_event(p, &trace);
+                            }
+                            if (packet_shape_ok &&
                                 __atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE) &&
                                 __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
                                 uint64_t expected = probe_before;
@@ -6036,6 +6319,25 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     p->consec_small_dcb_rejects = 0u;
                 }
 
+                if (pacer_trace_enabled(p)) {
+                    OptiFrameTraceEntry trace;
+                    memset(&trace, 0, sizeof(trace));
+                    trace.kind      = OPTI_TRACE_DCB_DECISION;
+                    trace.frame_seq = trace_frame_seq;
+                    trace.ptr0      = (uint64_t)(uintptr_t)dcb;
+                    trace.ptr1      = (uint64_t)(uintptr_t)cb_chk->bottom;
+                    trace.ptr2      = (uint64_t)(uintptr_t)cb_chk->up;
+                    trace.handle    = handle;
+                    trace.game_buf  = buf_idx;
+                    trace.code      = rcode;
+                    trace.flags     = (cb_ok ? 1u : 0u) | (can_append ? 2u : 0u) |
+                                      (gta_lsfg_x2 ? 4u : 0u) | (use_rt_append ? 8u : 0u);
+                    trace.a         = room_u32;
+                    trace.b         = min_w;
+                    trace.c         = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
+                    pacer_trace_event(p, &trace);
+                }
+
                 if (!use_rt_append) {
                     if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
                         (uint32_t)OPTI_FG_LSFG) {
@@ -6097,13 +6399,34 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         const uintptr_t up = (uintptr_t)cb_chk->up;
                         const uintptr_t down = (uintptr_t)cb_chk->down;
                         const uintptr_t top = (uintptr_t)cb_chk->top;
-                        if (base && ((base | up | down | top | packet) & 3u) == 0u &&
+                        const int packet_shape_ok = base &&
+                            ((base | up | down | top | packet) & 3u) == 0u &&
                             base <= packet && packet < up && up <= down && down <= top &&
-                            top - base <= (1u << 22) &&
+                            top - base <= (1u << 22);
+                        const int packet_ready = packet_shape_ok &&
                             __atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) &&
                             !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) &&
                             !__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE) &&
-                            __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == st_app) {
+                            __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == st_app;
+                        if (pacer_trace_enabled(p)) {
+                            OptiFrameTraceEntry trace;
+                            memset(&trace, 0, sizeof(trace));
+                            trace.kind      = OPTI_TRACE_APPEND_PROBE;
+                            trace.frame_seq = trace_frame_seq;
+                            trace.ptr0      = packet;
+                            trace.ptr1      = (uint64_t)base;
+                            trace.ptr2      = (uint64_t)up;
+                            trace.handle    = handle;
+                            trace.game_buf  = buf_idx;
+                            trace.code      = packet_shape_ok ? 1u : 0u;
+                            trace.flags     = (packet_ready ? 1u : 0u) |
+                                              (__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) << 8);
+                            trace.a         = (uint32_t)((down >= up) ? ((down - up) / sizeof(uint32_t)) : 0u);
+                            trace.b         = __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED);
+                            trace.c         = min_w;
+                            pacer_trace_event(p, &trace);
+                        }
+                        if (packet_ready) {
                             /* SubmitDcb must independently confirm this address.
                              * Actual FG still requires a valid head on a later flip. */
                             if (__atomic_fetch_add(&p->rt_append_probes, 1u, __ATOMIC_RELAXED) == 3u || pro_first) {
@@ -6115,6 +6438,8 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                             __atomic_store_n(&p->rt_append_probe_va, packet, __ATOMIC_RELEASE);
                             __atomic_store_n(&p->rt_append_state, 1u, __ATOMIC_RELEASE);
                             __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
+                            __atomic_store_n(&p->rt_append_trace_submit_misses, 0u, __ATOMIC_RELEASE);
                         }
                         pacer_lsfg_retire_claim(p, lsfg_gen);
                         return packet;
@@ -6271,6 +6596,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const uint64_t gpu_in_flight = (pub >= gpu_done) ? (pub - gpu_done) : 0u;
             if (next_seq > 1u && !menu_bypass && !was_bypassed) {
                 if (use_rt_append) {
+                    __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
                     inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words, 1,
                                                             gpu_in_flight, cur_done, next_seq, lbl,
                                                             &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count);
@@ -6288,6 +6614,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) == 0u) {
                         const int append_verified =
                             __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 2u;
+                        __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
                         inj_rc = pacer_try_stage_swap_fg_append(
                             p, flush, handle, buf_idx, inline_fail_room, append_verified,
                             gpu_in_flight, cur_done, next_seq, lbl, &lsfg_gen,
@@ -6307,6 +6634,32 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 }
                 pacer_record_flip_order(p, buf_idx, __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
                 (void)__atomic_exchange_n(&p->cut_reset_pending, 0u, __ATOMIC_ACQ_REL);
+            }
+            if (pacer_trace_enabled(p)) {
+                OptiFrameTraceEntry trace;
+                memset(&trace, 0, sizeof(trace));
+                trace.kind      = OPTI_TRACE_FG_INJECT;
+                trace.frame_seq = trace_frame_seq;
+                trace.queue_seq = next_seq;
+                trace.ptr0      = (uint64_t)(uintptr_t)dcb;
+                trace.ptr1      = (uint64_t)(uintptr_t)flush;
+                trace.ptr2      = p->cfg.gpu_label_va;
+                trace.handle    = handle;
+                trace.game_buf  = buf_idx;
+                trace.gen_buf0  = gbuf;
+                trace.gen_buf1  = gbuf2;
+                trace.real_buf  = rbuf;
+                trace.code      = (uint32_t)inj_rc;
+                trace.flags     = (use_rt_append ? 1u : 0u) |
+                                  (rt_append_native_marker ? 2u : 0u) |
+                                  (menu_bypass ? 4u : 0u) |
+                                  (was_bypassed ? 8u : 0u) |
+                                  ((inline_fail_code & 0xffu) << 8) |
+                                  ((inline_fail_room & 0xffffu) << 16);
+                trace.a         = gen_count;
+                trace.b         = (uint32_t)lsfg_gen;
+                trace.c         = lbl;
+                pacer_trace_event(p, &trace);
             }
             __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
         } else {
@@ -6398,6 +6751,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         s->vo_fg_rot      = 0u;
         s->lsfg_gen       = 0u;
         s->seq            = next_seq;
+        s->trace_frame_seq = trace_frame_seq;
         if (gen_count > 0u) {
             __atomic_store_n(&p->fg_presenting_active, 1u, __ATOMIC_RELEASE);
             p->consec_no_gen_flips = 0u;
@@ -6743,6 +7097,7 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
             s->vo_fg_rot      = vo_rot;
             s->lsfg_gen       = (vo_sub_fg != 0u) ? lsfg_gen : 0u;
             s->seq            = next_seq;
+            s->trace_frame_seq = next_seq;
             if (gen_count > 0u) {
                 __atomic_store_n(&p->fg_presenting_active, 1u, __ATOMIC_RELEASE);
                 p->consec_no_gen_flips = 0u;
@@ -7509,6 +7864,12 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
     }
     /* Error signal from SubmitDcb / SubmitMultiDcbs append call: fail closed permanently */
     if (dcb_words == 0u && !append_va_out && !append_words_out) {
+        pacer_trace_submit_dcb(p,
+                               __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
+                               dcb_va, dcb_words,
+                               __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE),
+                               0u, 0u, 3u,
+                               __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE), 1u);
         /* Failed submission cannot signal its label. Roll back only that
          * slot's reservation, never a later submission or the GPU counter. */
         for (uint32_t i = 0; dcb_va && i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
@@ -7558,9 +7919,19 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
             __atomic_store_n(&p->rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_state, 2u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+            pacer_trace_submit_dcb(p,
+                                   __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
+                                   dcb_va, dcb_words, probe_va, 0u, 0u, 1u, 2u, 1u);
             return -1;
         }
         {
+            const uint32_t miss_i = __atomic_fetch_add(&p->rt_append_trace_submit_misses, 1u,
+                                                        __ATOMIC_RELAXED);
+            if (miss_i < 4u) {
+                pacer_trace_submit_dcb(p,
+                                       __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
+                                       dcb_va, dcb_words, probe_va, 0u, 0u, 0u, 1u, miss_i);
+            }
             const uint32_t diag_i = __atomic_fetch_add(&g_rt_append_probe_miss_logs, 1u,
                                                         __ATOMIC_RELAXED);
             if (diag_i < 8u) {
@@ -7595,9 +7966,24 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
                 if (ib_va != 0u && ib_w > 0u) {
                     *append_va_out    = ib_va;
                     *append_words_out = ib_w;
+                    pacer_trace_submit_dcb(p,
+                                           __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
+                                           dcb_va, dcb_words, match_va, ib_va, ib_w, 2u, 2u, 1u);
                     return 1;
                 }
+                pacer_trace_submit_dcb(p,
+                                       __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
+                                       dcb_va, dcb_words, match_va, ib_va, ib_w, 3u, 2u, 0u);
                 return -1;
+            }
+        }
+        {
+            const uint32_t miss_i = __atomic_fetch_add(&p->rt_append_trace_submit_misses, 1u,
+                                                        __ATOMIC_RELAXED);
+            if (miss_i < 4u) {
+                pacer_trace_submit_dcb(p,
+                                       __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
+                                       dcb_va, dcb_words, match_va, 0u, 0u, 0u, 2u, miss_i);
             }
         }
         return 0;

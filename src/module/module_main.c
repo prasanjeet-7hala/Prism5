@@ -1693,6 +1693,7 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
                 fpo.on_flip_dcb_probe = want_adapters ? opti_adapter_probe_on_flip_dcb : NULL;
                 if (opti_flip_pacer_init(&m->flip_pacer, &fpc, &fpo) == 0) {
                     m->flip_pacer_init = 1;
+                    opti_flip_pacer_set_frame_trace(&m->flip_pacer, &m->shm->frame_trace);
                     opti_gpu_pipeline_attach_flip_pacer(&m->gpu, &m->flip_pacer);
                     if (want_adapters) {
                         opti_adapter_probe_set_fg_append(opti_flip_pacer_on_submit_dcb_rt,

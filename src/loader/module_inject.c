@@ -6987,6 +6987,44 @@ void opti_injector_merge_remote_shm(OptiInjectSession     *sess,
         }
     }
 
+    /* A remote snapshot can straddle in-game trace writes. Revalidate each
+     * copied slot by event_seq and refresh this small ring on every merge so
+     * an event that finished after an earlier snapshot is eventually retained. */
+    {
+        OptiFrameTraceRing *dst = &local_shm->frame_trace;
+        const OptiFrameTraceRing *src = &remote_snap->frame_trace;
+        const uint64_t r_total = __atomic_load_n(&src->write_idx, __ATOMIC_ACQUIRE);
+        uint32_t copy_seq = __atomic_load_n(&dst->copy_seq, __ATOMIC_ACQUIRE);
+        if (!(copy_seq & 1u) &&
+            __atomic_compare_exchange_n(&dst->copy_seq, &copy_seq, copy_seq + 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            uint64_t i;
+            const uint64_t start = r_total > OPTI_FRAME_TRACE_CAPACITY
+                ? r_total - OPTI_FRAME_TRACE_CAPACITY : 0u;
+            for (i = 0u; i < OPTI_FRAME_TRACE_CAPACITY; ++i) {
+                __atomic_store_n(&dst->entries[i].event_seq, 0u, __ATOMIC_RELAXED);
+            }
+            for (i = start; i < r_total; ++i) {
+                const OptiFrameTraceEntry *src_slot =
+                    &src->entries[i % OPTI_FRAME_TRACE_CAPACITY];
+                OptiFrameTraceEntry *dst_slot =
+                    &dst->entries[i % OPTI_FRAME_TRACE_CAPACITY];
+                const uint64_t expected = i + 1u;
+                const uint64_t seq0 = __atomic_load_n(&src_slot->event_seq, __ATOMIC_ACQUIRE);
+                if (seq0 == expected) {
+                    OptiFrameTraceEntry copy;
+                    memcpy(&copy, src_slot, sizeof(copy));
+                    if (__atomic_load_n(&src_slot->event_seq, __ATOMIC_ACQUIRE) == expected &&
+                        copy.event_seq == expected) {
+                        memcpy(dst_slot, &copy, sizeof(copy));
+                    }
+                }
+            }
+            __atomic_store_n(&dst->write_idx, r_total, __ATOMIC_RELEASE);
+            __atomic_store_n(&dst->copy_seq, copy_seq + 2u, __ATOMIC_RELEASE);
+        }
+    }
+
     /* 2. Mirror live in-game heartbeat */
     if (remote_snap->game_heartbeat_ms != 0u) {
         __atomic_store_n(&local_shm->game_heartbeat_ms,

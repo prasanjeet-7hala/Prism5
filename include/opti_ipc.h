@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 #define OPTI_IPC_MAGIC         UINT64_C(0x31435049354D5250) /* "PRM5IPC1" */
-#define OPTI_IPC_VERSION       4u
+#define OPTI_IPC_VERSION       5u
 
 #define OPTI_BOOTSTRAP_MAGIC   UINT64_C(0x31544F42354D5250) /* "PRM5BOT1" */
 #define OPTI_BOOTSTRAP_VERSION 4u
@@ -96,6 +96,150 @@ typedef struct OptiLogRing {
     uint32_t          _pad;
     char              lines[OPTI_LOG_RING_LINES][OPTI_LOG_LINE_LEN];
 } OptiLogRing;
+
+/* Compact, allocation-free per-frame path trace. The in-game writer records
+ * raw values only; JSON formatting happens when /api/report is downloaded. */
+#define OPTI_FRAME_TRACE_CAPACITY 512u
+
+typedef enum OptiFrameTraceKind {
+    OPTI_TRACE_SETFLIP       = 1u,
+    OPTI_TRACE_DCB_DECISION  = 2u,
+    OPTI_TRACE_APPEND_PROBE  = 3u,
+    OPTI_TRACE_SUBMIT_DCB    = 4u,
+    OPTI_TRACE_FG_INJECT     = 5u,
+    OPTI_TRACE_WORKER_BEGIN  = 6u,
+    OPTI_TRACE_WORKER_LABEL  = 7u,
+    OPTI_TRACE_FG_GATE       = 8u,
+    OPTI_TRACE_GEN_SUBMIT    = 9u,
+    OPTI_TRACE_REAL_SUBMIT   = 10u,
+    OPTI_TRACE_WORKER_DONE   = 11u,
+    OPTI_TRACE_FG_READY      = 12u
+} OptiFrameTraceKind;
+
+typedef struct OptiFrameTraceEntry {
+    uint64_t event_seq;   /* Published last; zero means slot is being written. */
+    uint64_t time_ns;
+    uint64_t frame_seq;   /* Real SetFlip sequence that owns the event. */
+    uint64_t queue_seq;   /* Present-worker sequence when the event reaches it. */
+    uint64_t ptr0;        /* Event-specific DCB, marker, or destination address. */
+    uint64_t ptr1;
+    uint64_t ptr2;
+    uint32_t kind;        /* OptiFrameTraceKind */
+    uint32_t code;        /* Event-specific return/status code. */
+    uint32_t flags;       /* Event-specific bit flags. */
+    int32_t  handle;
+    int32_t  game_buf;
+    int32_t  gen_buf0;
+    int32_t  gen_buf1;
+    int32_t  real_buf;
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+} OptiFrameTraceEntry;
+
+typedef struct OptiFrameTraceRing {
+    volatile uint32_t copy_seq; /* Daemon merge seqlock; zero for direct in-process writes. */
+    uint32_t          _pad;
+    volatile uint64_t write_idx;
+    OptiFrameTraceEntry entries[OPTI_FRAME_TRACE_CAPACITY];
+} OptiFrameTraceRing;
+
+static inline const char *opti_frame_trace_kind_name(uint32_t kind) {
+    switch (kind) {
+        case OPTI_TRACE_SETFLIP:      return "setflip";
+        case OPTI_TRACE_DCB_DECISION: return "dcb_decision";
+        case OPTI_TRACE_APPEND_PROBE: return "append_probe";
+        case OPTI_TRACE_SUBMIT_DCB:   return "submit_dcb";
+        case OPTI_TRACE_FG_INJECT:    return "fg_inject";
+        case OPTI_TRACE_WORKER_BEGIN: return "worker_begin";
+        case OPTI_TRACE_WORKER_LABEL: return "worker_label";
+        case OPTI_TRACE_FG_GATE:      return "fg_gate";
+        case OPTI_TRACE_GEN_SUBMIT:   return "generated_submit";
+        case OPTI_TRACE_REAL_SUBMIT:  return "real_submit";
+        case OPTI_TRACE_WORKER_DONE:  return "worker_done";
+        case OPTI_TRACE_FG_READY:     return "fg_ready";
+        default:                      return "unknown";
+    }
+}
+
+static inline void opti_ipc_frame_trace_push(OptiFrameTraceRing *ring,
+                                             const OptiFrameTraceEntry *entry) {
+    uint64_t             idx;
+    OptiFrameTraceEntry *slot;
+    if (!ring || !entry) {
+        return;
+    }
+    idx  = __atomic_fetch_add(&ring->write_idx, 1u, __ATOMIC_RELAXED);
+    slot = &ring->entries[idx % OPTI_FRAME_TRACE_CAPACITY];
+    __atomic_store_n(&slot->event_seq, 0u, __ATOMIC_RELAXED);
+    slot->time_ns  = entry->time_ns;
+    slot->frame_seq = entry->frame_seq;
+    slot->queue_seq = entry->queue_seq;
+    slot->ptr0     = entry->ptr0;
+    slot->ptr1     = entry->ptr1;
+    slot->ptr2     = entry->ptr2;
+    slot->kind     = entry->kind;
+    slot->code     = entry->code;
+    slot->flags    = entry->flags;
+    slot->handle   = entry->handle;
+    slot->game_buf = entry->game_buf;
+    slot->gen_buf0 = entry->gen_buf0;
+    slot->gen_buf1 = entry->gen_buf1;
+    slot->real_buf = entry->real_buf;
+    slot->a        = entry->a;
+    slot->b        = entry->b;
+    slot->c        = entry->c;
+    __atomic_store_n(&slot->event_seq, idx + 1u, __ATOMIC_RELEASE);
+}
+
+static inline size_t opti_ipc_frame_trace_copy_recent(const OptiFrameTraceRing *ring,
+                                                       OptiFrameTraceEntry *out,
+                                                       size_t max_entries,
+                                                       uint64_t *total_out) {
+    uint32_t tries;
+    if (total_out) {
+        *total_out = 0u;
+    }
+    if (!ring || !out || max_entries == 0u) {
+        return 0u;
+    }
+    if (max_entries > OPTI_FRAME_TRACE_CAPACITY) {
+        max_entries = OPTI_FRAME_TRACE_CAPACITY;
+    }
+    for (tries = 0u; tries < 4u; ++tries) {
+        const uint32_t copy0 = __atomic_load_n(&ring->copy_seq, __ATOMIC_ACQUIRE);
+        uint64_t       total;
+        uint64_t       start;
+        size_t         copied = 0u;
+        uint64_t       i;
+        if (copy0 & 1u) {
+            continue;
+        }
+        total = __atomic_load_n(&ring->write_idx, __ATOMIC_ACQUIRE);
+        start = total > max_entries ? total - max_entries : 0u;
+        for (i = start; i < total; ++i) {
+            const OptiFrameTraceEntry *slot =
+                &ring->entries[i % OPTI_FRAME_TRACE_CAPACITY];
+            const uint64_t expected = i + 1u;
+            const uint64_t seq0 = __atomic_load_n(&slot->event_seq, __ATOMIC_ACQUIRE);
+            if (seq0 != expected) {
+                continue;
+            }
+            memcpy(&out[copied], slot, sizeof(*slot));
+            if (__atomic_load_n(&slot->event_seq, __ATOMIC_ACQUIRE) == expected &&
+                out[copied].event_seq == expected) {
+                ++copied;
+            }
+        }
+        if (copy0 == __atomic_load_n(&ring->copy_seq, __ATOMIC_ACQUIRE)) {
+            if (total_out) {
+                *total_out = total;
+            }
+            return copied;
+        }
+    }
+    return 0u;
+}
 
 /* =========================================================================
  * Runtime Telemetry Snapshot (Published by Worker -> Read by Web UI /api/status)
@@ -342,6 +486,8 @@ typedef struct OptiSharedState {
 
     /* Live ring buffer for /api/logs & diagnostic bundles */
     OptiLogRing          logs;
+    /* Recent structured frame path events, merged from the in-game module. */
+    OptiFrameTraceRing   frame_trace;
 } OptiSharedState;
 
 /* =========================================================================

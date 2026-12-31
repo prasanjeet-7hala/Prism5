@@ -59,6 +59,8 @@ extern "C" {
 #define OPTI_FLIP_REG_START_SEPARATE 12
 #define OPTI_VO_FLIP_QUEUE_FULL      ((int32_t)0x80290012)
 
+struct OptiFrameTraceRing;
+
 typedef enum OptiFlipPacerState {
     OPTI_PACER_UNINIT  = 0,
     OPTI_PACER_IDLE    = 1,
@@ -222,6 +224,7 @@ typedef struct OptiFlipSlot {
     uint8_t  low_latency;
     uint8_t  _pad[2];
     uint64_t lsfg_gen;       /* Claimed LSFG block generation owned by this VO slot */
+    uint64_t trace_frame_seq;/* Real SetFlip sequence for cross-thread trace correlation. */
 } OptiFlipSlot;
 
 typedef struct OptiFlipPacerStats {
@@ -274,6 +277,7 @@ typedef struct OptiFlipPacerStats {
 typedef struct OptiFlipPacer {
     OptiFlipPacerConfig cfg;
     OptiFlipPacerOps    ops;
+    struct OptiFrameTraceRing *frame_trace; /* Optional bounded raw-event sink; no I/O on hooks. */
 
     volatile uint32_t   state;
     volatile int        enabled;
@@ -490,6 +494,8 @@ typedef struct OptiFlipPacer {
     volatile uint32_t   pbz_probe_generation; /* swapchain owning the observed packet */
     volatile uint64_t   rt_append_probe_va;       /* Write VA observed in small present DCB during probe */
     volatile uint64_t   rt_append_match_va;       /* Opening CB-flush VA in current present DCB awaiting submit */
+    volatile uint64_t   rt_append_trace_frame_seq;/* SetFlip sequence that armed/staged the append marker. */
+    volatile uint32_t   rt_append_trace_submit_misses; /* Bounded per-marker DCB miss samples for frame trace. */
     volatile uint64_t   rt_append_ib_va;          /* Staged 64 KiB-aligned WB_ONION FG IB1 VA */
     volatile uint32_t   rt_append_ib_words;       /* Staged FG IB1 dword count (swap_fg + closing RELEASE_MEM) */
     uint32_t            _pad_rt_app2;
@@ -598,6 +604,8 @@ uint64_t opti_flip_pacer_base_period_ns(const OptiFlipPacer *p, uint32_t eff_mul
 int      opti_flip_pacer_init(OptiFlipPacer             *p,
                               const OptiFlipPacerConfig *cfg,
                               const OptiFlipPacerOps    *ops_override);
+void     opti_flip_pacer_set_frame_trace(OptiFlipPacer *p,
+                                         struct OptiFrameTraceRing *trace);
 void     opti_flip_pacer_shutdown(OptiFlipPacer *p);
 void     opti_flip_pacer_shutdown_after_drain(OptiFlipPacer *p, int pipeline_drained);
 

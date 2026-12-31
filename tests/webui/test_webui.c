@@ -945,11 +945,23 @@ static OPTI_TEST_NOINLINE void test_headless_routes_and_security(void) {
         ASSERT_TRUE(strstr(res.body, "-1 GiB diet active") != NULL, "logs contain ring lines");
         opti_http_response_free(&res);
 
+        {
+            OptiFrameTraceEntry event;
+            memset(&event, 0, sizeof(event));
+            event.kind = OPTI_TRACE_SETFLIP;
+            event.frame_seq = 7u;
+            event.ptr0 = UINT64_C(0x1234);
+            event.game_buf = 2;
+            opti_ipc_frame_trace_push(&shm.frame_trace, &event);
+        }
         snprintf(req.path, sizeof(req.path), "/api/report");
         opti_webui_handle_request(srv, &req, &res);
         ASSERT_EQ_INT(res.status, 200, "GET /api/report 200");
         ASSERT_TRUE(strstr(res.extra_headers, "prism5-report.json") != NULL, "report uses prism5 filename");
         ASSERT_TRUE(strstr(res.body, "\"report_schema\":1") != NULL, "report JSON schema present");
+        ASSERT_TRUE(strstr(res.body, "\"frame_trace\":") != NULL, "report includes per-frame trace");
+        ASSERT_TRUE(strstr(res.body, "\"event\":\"setflip\"") != NULL, "frame trace event serialized");
+        ASSERT_TRUE(strstr(res.body, "0x1234") != NULL, "frame trace pointer serialized exactly");
         opti_http_response_free(&res);
     }
 
