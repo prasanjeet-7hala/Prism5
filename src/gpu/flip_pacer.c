@@ -1730,8 +1730,10 @@ static int pacer_cancel_unclaimed_rt_append(OptiFlipPacer *p) {
                                                   __ATOMIC_SEQ_CST,
                                                   __ATOMIC_RELAXED);
                 canceled = (uint32_t)pair;
-                (void)__atomic_compare_exchange_n(&p->vo_submit_slot_lbl[i], &canceled,
-                                                  0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                if (__atomic_compare_exchange_n(&p->vo_submit_slot_lbl[i], &canceled,
+                                                0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&p->vo_submit_accepted_ns[i], 0u, __ATOMIC_RELEASE);
+                }
             }
         }
         break;
@@ -1976,6 +1978,7 @@ static void pacer_free_vo_submit_bufs_locked(OptiFlipPacer *p) {
         p->vo_submit_va[i]       = NULL;
         p->vo_submit_phys[i]     = -1;
         __atomic_store_n(&p->vo_submit_slot_lbl[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->vo_submit_accepted_ns[i], 0u, __ATOMIC_RELEASE);
     }
     p->vo_submit_bytes = 0u;
     p->vo_submit_rr = 0u;
@@ -3317,6 +3320,8 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
     uint64_t t_start;
     uint64_t now;
     uint32_t first_lbl;
+    int      append_slot = -1;
+    int      append_submitted = 0;
 #ifdef __PROSPERO__
     uint32_t burst = 64u;
 #endif
@@ -3335,6 +3340,28 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
         *waited_out = 1;
     }
     t_start = pacer_now_ns(p);
+    /* Render-thread append labels are reserved before the game reaches
+     * SubmitDcb. Do not spend their GPU completion budget during that gap. */
+    if (target_lbl != 0u && label_va == p->cfg.gpu_label_va) {
+        uint32_t i;
+        for (i = 0u; i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
+            const uint32_t slot_lbl =
+                __atomic_load_n(&p->vo_submit_slot_lbl[i], __ATOMIC_ACQUIRE);
+            const uint64_t pair = __atomic_load_n(&p->rt_label_pair[i], __ATOMIC_ACQUIRE);
+            if (slot_lbl == target_lbl && (uint32_t)pair == target_lbl) {
+                append_slot = (int)i;
+                break;
+            }
+        }
+        if (append_slot >= 0) {
+            const uint64_t accepted_ns =
+                __atomic_load_n(&p->vo_submit_accepted_ns[append_slot], __ATOMIC_ACQUIRE);
+            if (accepted_ns != 0u) {
+                t_start = accepted_ns;
+                append_submitted = 1;
+            }
+        }
+    }
     while (!__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE)) {
         if (target_lbl && label_va == p->cfg.gpu_label_va &&
             __atomic_load_n(&p->rt_rejected_label, __ATOMIC_ACQUIRE) == target_lbl) return 1;
@@ -3358,6 +3385,14 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
             return 0;
         }
 #endif
+        if (append_slot >= 0 && !append_submitted) {
+            const uint64_t accepted_ns =
+                __atomic_load_n(&p->vo_submit_accepted_ns[append_slot], __ATOMIC_ACQUIRE);
+            if (accepted_ns != 0u) {
+                t_start = accepted_ns;
+                append_submitted = 1;
+            }
+        }
         now = pacer_now_ns(p);
         if (now > t_start && (now - t_start) >= OPTI_PACER_LABEL_TIMEOUT) {
             const uint32_t cto =
@@ -5941,6 +5976,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
 
                 const uint32_t prior = __atomic_load_n(&p->last_fg_gpu_label, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&p->rt_label_pair[slot_i], ((uint64_t)prior << 32) | lbl, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->vo_submit_accepted_ns[slot_i], 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->vo_submit_slot_lbl[slot_i], lbl, __ATOMIC_RELEASE);
                 p->vo_submit_rr               = ((uint32_t)slot_i + 1u) % OPTI_FLIP_VO_SUBMIT_SLOTS;
                 __atomic_store_n(&p->last_fg_gpu_label, lbl, __ATOMIC_SEQ_CST);
@@ -8163,14 +8199,41 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
                 (void)__atomic_compare_exchange_n(&p->last_fg_gpu_label, &rejected,
                     (uint32_t)(pair >> 32), 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
                 rejected = (uint32_t)pair;
-                (void)__atomic_compare_exchange_n(&p->vo_submit_slot_lbl[i], &rejected,
-                                                  0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                if (__atomic_compare_exchange_n(&p->vo_submit_slot_lbl[i], &rejected,
+                                                0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&p->vo_submit_accepted_ns[i], 0u, __ATOMIC_RELEASE);
+                }
             }
             break;
         }
         __atomic_store_n(&p->rt_append_match_va, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->rt_append_state, 3u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    /* Positive no-output callback is the adapter's acknowledgement that the
+     * staged IB1 was accepted by AGC. The worker may already be waiting on
+     * this label, so publish the timestamp atomically per staging slot. */
+    if (dcb_words != 0u && !append_va_out && !append_words_out) {
+        uint32_t i;
+        for (i = 0u; dcb_va != 0u && i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
+            if ((uint64_t)(uintptr_t)p->vo_submit_va[i] == dcb_va) {
+                const uint32_t slot_lbl =
+                    __atomic_load_n(&p->vo_submit_slot_lbl[i], __ATOMIC_ACQUIRE);
+                const uint64_t pair =
+                    __atomic_load_n(&p->rt_label_pair[i], __ATOMIC_ACQUIRE);
+                if (slot_lbl != 0u && (uint32_t)pair == slot_lbl) {
+                    uint64_t accepted_ns = pacer_now_ns(p);
+                    uint64_t empty = 0u;
+                    if (accepted_ns == 0u) accepted_ns = 1u;
+                    (void)__atomic_compare_exchange_n(&p->vo_submit_accepted_ns[i], &empty,
+                                                      accepted_ns, 0, __ATOMIC_RELEASE,
+                                                      __ATOMIC_RELAXED);
+                    return 1;
+                }
+                break;
+            }
+        }
         return 0;
     }
     if (!__atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE)) {

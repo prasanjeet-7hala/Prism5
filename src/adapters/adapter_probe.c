@@ -10128,6 +10128,8 @@ opti_probe_submit_multi_append_one(OptiProbeMultiDcbSubmitFn orig_fn,
     }
     if (r != 0 && app_cb) {
         (void)app_cb(app_user, app_va, 0u, NULL, NULL);
+    } else if (r == 0 && app_cb) {
+        (void)app_cb(app_user, app_va, app_wc, NULL, NULL);
     }
     return r;
 }
@@ -10283,6 +10285,9 @@ opti_probe_submit_multi_with_append(OptiProbeMultiDcbSubmitFn orig_fn,
             }
             return orig_fn(a0, a1, a2, a3, a4, a5);
         }
+        if (app_cb) {
+            (void)app_cb(app_user, app_va, app_wc, NULL, NULL);
+        }
         return r;
     }
     if ((lay == OPTI_LAY_A || lay == OPTI_LAY_B ||
@@ -10328,6 +10333,9 @@ opti_probe_submit_multi_with_append(OptiProbeMultiDcbSubmitFn orig_fn,
                 (void)app_cb(app_user, app_va, 0u, NULL, NULL);
             }
             return orig_fn(a0, a1, a2, a3, a4, a5);
+        }
+        if (app_cb) {
+            (void)app_cb(app_user, app_va, app_wc, NULL, NULL);
         }
         return r;
     }
@@ -10612,6 +10620,9 @@ static int64_t opti_probe_submit_dcb_common(uint64_t orig_fn,
                     app_lay, app_is_b, app_va, app_wc, a0, a1, a2, a3, a4, a5);
                 if (r_app != 0 && app_cb) {
                     (void)app_cb(app_user, app_va, 0u, NULL, NULL);
+                } else if (r_app == 0 && app_cb) {
+                    /* Start the GPU wait budget only after AGC accepts the IB1. */
+                    (void)app_cb(app_user, app_va, app_wc, NULL, NULL);
                 }
             }
         }
@@ -10830,6 +10841,8 @@ static int64_t opti_probe_submit_command_buffer_common(uint64_t orig_fn,
             if (((OptiSubmitCommandBufferFn)(uintptr_t)orig_fn)(a0,
                     (uint64_t)(uintptr_t)&append_desc) != 0) {
                 (void)app_cb(app_user, app_va, 0u, NULL, NULL);
+            } else {
+                (void)app_cb(app_user, app_va, app_wc, NULL, NULL);
             }
         } else {
             (void)app_cb(app_user, app_va, 0u, NULL, NULL);
@@ -10946,6 +10959,9 @@ static int64_t opti_probe_submit_multi_common(uint64_t orig_fn, int queue_contex
                     : 0;
             if (app_emitted > 0) {
                 /* app_va's own chunk succeeded (r == 0) and is live on GPU; never roll back. */
+                if (app_cb) {
+                    (void)app_cb(app_user, app_va, app_wc, NULL, NULL);
+                }
             } else if (app_emitted < 0) {
                 if (app_cb) {
                     (void)app_cb(app_user, app_va, 0u, NULL, NULL);

@@ -401,6 +401,7 @@ typedef struct OptiFlipPacer {
     void               *vo_submit_va[OPTI_FLIP_VO_SUBMIT_SLOTS];
     int64_t             vo_submit_phys[OPTI_FLIP_VO_SUBMIT_SLOTS];
     uint32_t            vo_submit_slot_lbl[OPTI_FLIP_VO_SUBMIT_SLOTS];
+    volatile uint64_t   vo_submit_accepted_ns[OPTI_FLIP_VO_SUBMIT_SLOTS]; /* AGC accepted staged FG IB1 */
     uint64_t            rt_label_pair[OPTI_FLIP_VO_SUBMIT_SLOTS]; /* previous and staged FG labels */
     uint32_t            rt_rejected_label;
     uint32_t            vo_submit_rr;

@@ -3134,6 +3134,15 @@ typedef struct VrrTestEnv {
     int32_t        watch_buf_slot;
     uint32_t       vblank_step_ns;
     volatile uint32_t gpu_label;
+    OptiFlipPacer *deferred_append_ack_pacer;
+    uint64_t       deferred_append_ack_start_ns;
+    uint64_t       deferred_append_ack_after_ns;
+    uint64_t       deferred_gpu_done_after_ns;
+    uint64_t       deferred_append_va;
+    uint32_t       deferred_append_words;
+    uint32_t       deferred_gpu_label;
+    uint8_t        deferred_append_ack_sent;
+    uint8_t        deferred_gpu_done_sent;
 } VrrTestEnv;
 
 static VrrTestEnv g_vrr_env;
@@ -3151,6 +3160,23 @@ static void mock_vrr_sleep_us(void *ctx, uint32_t us) {
         g_vrr_env.late_wake = 2u;
     }
     g_vrr_env.now_ns += (uint64_t)us * UINT64_C(1000);
+    if (g_vrr_env.deferred_append_ack_pacer) {
+        const uint64_t elapsed = g_vrr_env.now_ns - g_vrr_env.deferred_append_ack_start_ns;
+        if (!g_vrr_env.deferred_append_ack_sent &&
+            elapsed >= g_vrr_env.deferred_append_ack_after_ns) {
+            (void)opti_flip_pacer_on_submit_dcb_rt(g_vrr_env.deferred_append_ack_pacer,
+                                                   g_vrr_env.deferred_append_va,
+                                                   g_vrr_env.deferred_append_words,
+                                                   NULL, NULL);
+            g_vrr_env.deferred_append_ack_sent = 1u;
+        }
+        if (!g_vrr_env.deferred_gpu_done_sent &&
+            elapsed >= g_vrr_env.deferred_gpu_done_after_ns) {
+            __atomic_store_n(&g_vrr_env.gpu_label, g_vrr_env.deferred_gpu_label,
+                             __ATOMIC_RELEASE);
+            g_vrr_env.deferred_gpu_done_sent = 1u;
+        }
+    }
 }
 
 static int32_t mock_vrr_wait_vblank(int32_t handle) {
@@ -5048,11 +5074,13 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     const int gta_missing_append_buffers = late_cursor == 17;
     const int gta_unverified_inline_append = late_cursor == 18;
     const int gta_invalid_head_append = late_cursor == 19;
+    const int gta_delayed_submit_ack = late_cursor == 20;
     const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers ||
-                              gta_unverified_inline_append || gta_invalid_head_append;
+                              gta_unverified_inline_append || gta_invalid_head_append ||
+                              gta_delayed_submit_ack;
     if (native_cursor_return) late_cursor = 0;
     if (gta_delayed_probe || gta_missing_append_buffers || gta_unverified_inline_append ||
-        gta_invalid_head_append) {
+        gta_invalid_head_append || gta_delayed_submit_ack) {
         late_cursor = 0;
     }
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
@@ -5523,11 +5551,39 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     assert(pacer.rt_append_match_va == 0u && pacer.rt_append_active == 0u &&
            pacer.rt_append_pending_presents == 0u);
 
+    if (gta_delayed_submit_ack) {
+        uint32_t i;
+        const uint32_t target_lbl = pacer.last_fg_gpu_label;
+        assert(target_lbl != 0u);
+        for (i = 0u; i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
+            if (pacer.vo_submit_slot_lbl[i] == target_lbl) {
+                assert(__atomic_load_n(&pacer.vo_submit_accepted_ns[i], __ATOMIC_ACQUIRE) != 0u);
+                __atomic_store_n(&pacer.vo_submit_accepted_ns[i], 0u, __ATOMIC_RELEASE);
+                g_vrr_env.deferred_append_va = (uint64_t)(uintptr_t)pacer.vo_submit_va[i];
+                g_vrr_env.deferred_append_words = pacer.rt_append_ib_words;
+                break;
+            }
+        }
+        assert(i < OPTI_FLIP_VO_SUBMIT_SLOTS && g_vrr_env.deferred_append_va != 0u);
+        g_vrr_env.gpu_label = target_lbl - 1u;
+        g_vrr_env.deferred_append_ack_pacer = &pacer;
+        g_vrr_env.deferred_append_ack_start_ns = g_vrr_env.now_ns;
+        g_vrr_env.deferred_append_ack_after_ns = UINT64_C(22000000);
+        g_vrr_env.deferred_gpu_done_after_ns = UINT64_C(129000000);
+        g_vrr_env.deferred_gpu_label = target_lbl;
+    }
+
     /* Worker presents generated + real_copy scanout buffers cleanly! */
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
     opti_flip_pacer_get_stats(&pacer, &fst);
     assert(fst.fg_flips_presented == 1u);
     assert(fst.flip_fg_injected == 1u);
+    if (gta_delayed_submit_ack) {
+        assert(g_vrr_env.deferred_append_ack_sent && g_vrr_env.deferred_gpu_done_sent);
+        assert(pacer.stat_label_timeouts == 0u && pacer.gpu_fault_paused == 0u);
+        assert(pacer.worker_done == pacer.pub_seq);
+        g_vrr_env.deferred_append_ack_pacer = NULL;
+    }
     if (gta_delayed_probe || gta_invalid_head_append) {
         /* The remaining assertions cover the Wukong idle and append-failure paths. */
         goto cleanup_rt_append;
@@ -6750,6 +6806,7 @@ int main(void) {
     /* GTA: after the append route is verified, stage against the native SetFlip
      * packet when the callback has no valid DCB head. */
     test_small_dcb_render_thread_ib1_append(19);
+    test_small_dcb_render_thread_ib1_append(20);
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);
