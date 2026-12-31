@@ -2188,15 +2188,19 @@ static OPTI_TEST_NOINLINE void test_universal_zero_ini_and_profile_adapter_routi
         OptiProfile        prof;
         OptiConfig         cfg;
         OptiAdapterContext ctx;
-        uint8_t            eboot[1024];
+        uint8_t           *eboot;
+        size_t             eboot_map_size;
         int                conf = 0;
         const OptiAdapter *sel;
+
+        eboot = test_alloc_code_fixture(1024u, &eboot_map_size);
+        assert(eboot != NULL);
 
         assert(opti_profile_resolve_for_title(k_games[i].title_id, "/nonexistent_dir_opti", &prof) == 0);
         assert(strcmp(prof.id, k_games[i].expected_id) == 0);
         assert(prof.is_wildcard == k_games[i].expected_wildcard);
 
-        memset(eboot, 0x90, sizeof(eboot));
+        memset(eboot, 0x90, 1024u);
         if (k_games[i].has_fsr2_sig) {
             memcpy(eboot + 128u, fsr2_pro, sizeof(fsr2_pro));
         }
@@ -2204,12 +2208,13 @@ static OPTI_TEST_NOINLINE void test_universal_zero_ini_and_profile_adapter_routi
             memcpy(eboot + 512u, "r.ScreenPercentage", 19u);
             memcpy(eboot + 560u, "r.DynamicRes.MinScreenPercentage", 33u);
         }
+        test_seal_code_fixture(eboot, eboot_map_size);
 
         opti_config_init_defaults(&cfg);
         memset(&ctx, 0, sizeof(ctx));
         ctx.title_id       = k_games[i].title_id;
         ctx.eboot_base     = (uint64_t)(uintptr_t)eboot;
-        ctx.eboot_size     = sizeof(eboot);
+        ctx.eboot_size     = 1024u;
         ctx.console_model  = (uint32_t)OPTI_CONSOLE_BASE;
         ctx.config         = &cfg;
         ctx.active_profile = &prof;
@@ -2229,6 +2234,7 @@ static OPTI_TEST_NOINLINE void test_universal_zero_ini_and_profile_adapter_routi
         }
         opti_adapter_uninstall_active(&ctx);
         assert(opti_adapter_get_active() == NULL);
+        assert(munmap(eboot, eboot_map_size) == 0);
     }
 
     printf("[PASS] test_universal_zero_ini_and_profile_adapter_routing\n");

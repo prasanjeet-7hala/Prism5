@@ -287,6 +287,8 @@ typedef struct OptiFlipPacer {
     volatile uint64_t   lag_paused_since_ns;   /* Timestamp when transient lag_paused tripped */
     volatile int        gpu_fault_paused;      /* Sticky latch after 3 consecutive GPU label timeouts */
     volatile uint32_t   consec_label_timeouts; /* Consecutive GPU label timeouts (reset on completion) */
+    volatile uint32_t   gpu_pending_label;     /* Unretired EOP label after a worker timeout */
+    volatile uint64_t   gpu_pending_seq;       /* Queue sequence paired with gpu_pending_label */
     volatile int        antilag_enabled;
     volatile uint8_t    fg_low_latency;
     volatile uint32_t   fg_multiplier;

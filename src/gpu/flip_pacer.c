@@ -1028,6 +1028,75 @@ static uint32_t pacer_read_gpu_label(const OptiFlipPacer *p) {
     return p ? pacer_read_gpu_label_at(p, p->cfg.gpu_label_va) : 0u;
 }
 
+static void pacer_advance_gpu_done(OptiFlipPacer *p, uint64_t seq) {
+    uint64_t done;
+    if (!p) {
+        return;
+    }
+    done = __atomic_load_n(&p->gpu_done_seq, __ATOMIC_ACQUIRE);
+    while (seq > done &&
+           !__atomic_compare_exchange_n(&p->gpu_done_seq, &done, seq, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void pacer_note_gpu_pending(OptiFlipPacer *p, uint32_t label, uint64_t seq) {
+    uint32_t pending;
+    if (!p || label == 0u) {
+        return;
+    }
+    pending = __atomic_load_n(&p->gpu_pending_label, __ATOMIC_ACQUIRE);
+    while (pending == 0u || (int32_t)(label - pending) > 0) {
+        /* Only the presentation worker publishes pending EOPs. Store the
+         * matching queue sequence before publishing its label. */
+        __atomic_store_n(&p->gpu_pending_seq, seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->gpu_pending_label, label, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+/* A label timeout is not a GPU retirement. Keep its buffer ownership until a
+ * later read confirms the exact EOP label, even if the worker already passed
+ * the corresponding present slot. */
+static void pacer_refresh_gpu_pending(OptiFlipPacer *p) {
+    uint32_t pending;
+    uint32_t current;
+    uint32_t timeouts;
+    uint64_t worker_done;
+    uint64_t pending_seq;
+    uint64_t done_ns;
+    if (!p || p->cfg.gpu_label_va == 0u) {
+        return;
+    }
+    pending = __atomic_load_n(&p->gpu_pending_label, __ATOMIC_ACQUIRE);
+    if (pending == 0u) {
+        return;
+    }
+    timeouts = __atomic_load_n(&p->consec_label_timeouts, __ATOMIC_ACQUIRE);
+    current = pacer_read_gpu_label(p);
+    if ((int32_t)(current - pending) < 0) {
+        return;
+    }
+    pending_seq = __atomic_load_n(&p->gpu_pending_seq, __ATOMIC_RELAXED);
+    worker_done = __atomic_load_n(&p->worker_done, __ATOMIC_ACQUIRE);
+    /* The late EOP can become visible just before the worker publishes
+     * worker_done. Keep the pair pending until that sequence crosses the
+     * worker boundary. */
+    if (worker_done < pending_seq) {
+        return;
+    }
+    if (!__atomic_compare_exchange_n(&p->gpu_pending_label, &pending, 0u, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    __atomic_store_n(&p->gpu_pending_seq, 0u, __ATOMIC_RELAXED);
+    (void)__atomic_compare_exchange_n(&p->consec_label_timeouts, &timeouts, 0u, 0,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    pacer_advance_gpu_done(p, pending_seq);
+    done_ns = pacer_now_ns(p);
+    opti_antilag_on_gpu_done(&p->antilag, pending_seq, done_ns);
+}
+
 static int32_t clamp_safe_flip_rate(int32_t rate) {
     /* PS5 libSceVideoOut rejects/crashes on rate >= 3 (e.g. 30 FPS games on 120 Hz HDMI).
      * Clamp any rate > 2 down to 1 (matching verified ViceTuner 120 Hz crash guard). */
@@ -2019,7 +2088,8 @@ static int pacer_single_buf_idle(const OptiFlipPacer *p,
     }
     /* Guard 1: buffer still queued in p->ring awaiting Present Worker submit */
     use_seq = __atomic_load_n(&p->gen_buf_in_use_seq[slot], __ATOMIC_ACQUIRE);
-    if (use_seq > cur_done) {
+    if (use_seq > cur_done ||
+        use_seq > __atomic_load_n(&p->gpu_done_seq, __ATOMIC_ACQUIRE)) {
         return 0;
     }
     /* Guard 2: exact ps5-mvfg per-buffer VideoOut guard (off-screen & unqueued!) */
@@ -3338,6 +3408,8 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         return 0;
     }
 
+    pacer_refresh_gpu_pending(p);
+
     if (__atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_exchange_n(&p->diag_fg_reject_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
@@ -3430,6 +3502,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
     {
         int            label_timed_out = 0;
         int            waited_for_gpu  = 0;
+        int            gpu_label_verified = 1;
         const uint32_t hz              = __atomic_load_n(&p->refresh_hz, __ATOMIC_ACQUIRE);
         const uint64_t vb_raw          = __atomic_load_n(&p->vblank_ns, __ATOMIC_RELAXED);
         const uint64_t vblank          = (vb_raw > 0u)
@@ -3439,10 +3512,31 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         const uint64_t base_per        = opti_flip_pacer_base_period_ns(
             p, (slot.gen_count > 0u) ? (slot.gen_count + 1u) : 2u);
 
-        if (slot.use_gpu_label && p->cfg.gpu_label_va != 0u &&
-            !__atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE)) {
-            label_timed_out = pacer_wait_gpu_label_at(p, p->cfg.gpu_label_va,
-                                                      slot.label_val, &waited_for_gpu);
+        if (slot.use_gpu_label && p->cfg.gpu_label_va != 0u) {
+            if (!__atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE)) {
+                const uint32_t timeouts_before =
+                    __atomic_load_n(&p->consec_label_timeouts, __ATOMIC_ACQUIRE);
+                label_timed_out = pacer_wait_gpu_label_at(p, p->cfg.gpu_label_va,
+                                                          slot.label_val, &waited_for_gpu);
+                if (label_timed_out &&
+                    __atomic_load_n(&p->consec_label_timeouts, __ATOMIC_ACQUIRE) > timeouts_before) {
+                    pacer_note_gpu_pending(p, slot.label_val, slot.seq);
+                }
+                /* A rejected label is safe only when no earlier EOP remains pending. */
+                gpu_label_verified = !label_timed_out ||
+                    (__atomic_load_n(&p->rt_rejected_label, __ATOMIC_ACQUIRE) == slot.label_val);
+            } else {
+                const uint32_t current = pacer_read_gpu_label_at(p, p->cfg.gpu_label_va);
+                gpu_label_verified = (int32_t)(current - slot.label_val) >= 0;
+                label_timed_out = !gpu_label_verified;
+                if (!gpu_label_verified) {
+                    pacer_note_gpu_pending(p, slot.label_val, slot.seq);
+                }
+            }
+        }
+        pacer_refresh_gpu_pending(p);
+        if (__atomic_load_n(&p->gpu_pending_label, __ATOMIC_ACQUIRE) != 0u) {
+            gpu_label_verified = 0;
         }
         trace_label_timeout = label_timed_out ? 1u : 0u;
 
@@ -3452,8 +3546,10 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         }
 
         now = pacer_now_ns(p);
-        __atomic_store_n(&p->gpu_done_seq, slot.seq, __ATOMIC_RELEASE);
-        opti_antilag_on_gpu_done(&p->antilag, slot.seq, now);
+        if (gpu_label_verified) {
+            pacer_advance_gpu_done(p, slot.seq);
+            opti_antilag_on_gpu_done(&p->antilag, slot.seq, now);
+        }
         if (pacer_trace_enabled(p)) {
             OptiFrameTraceEntry trace;
             memset(&trace, 0, sizeof(trace));
@@ -3985,6 +4081,11 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         pacer_trace_event(p, &trace);
     }
     __atomic_store_n(&p->worker_done, slot.seq, __ATOMIC_RELEASE);
+    /* The label may have completed after the worker's last check but before
+     * worker_done became visible. Recheck now so that late completion cannot
+     * clear gpu_pending_label while this sequence is still missing from the
+     * completed watermark. */
+    pacer_refresh_gpu_pending(p);
     pacer_maybe_recover_lag(p);
     return 1;
 }

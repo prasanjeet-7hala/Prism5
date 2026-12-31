@@ -425,6 +425,9 @@ static uint32_t g_integ_unreg_calls = 0u;
 static uint64_t g_integ_now_ns      = UINT64_C(5000000000);
 static uint32_t g_integ_orig_flips  = 0u;
 static uint32_t g_integ_fake_pkt    = 0xFFFF1000u;
+static volatile uint32_t *g_integ_late_eop_label_va;
+static const volatile uint32_t *g_integ_late_eop_label_source;
+static const volatile int *g_integ_late_eop_fault_gate;
 
 static int32_t integ_mock_dmem_alloc(void *ctx, uint64_t bytes, uint64_t align, int64_t *phys_out, void **va_out) {
     uint32_t s = g_integ_dmem_allocs++ % 4u;
@@ -478,6 +481,17 @@ static int32_t integ_mock_wait_vblank(int32_t h) {
 }
 static int32_t integ_mock_set_flip_rate(int32_t h, int32_t rate) {
     (void)h; (void)rate;
+    return 0;
+}
+static int32_t integ_mock_set_flip_rate_publish_late_eop(int32_t h, int32_t rate) {
+    (void)h; (void)rate;
+    if (g_integ_late_eop_label_va && g_integ_late_eop_label_source &&
+        g_integ_late_eop_fault_gate && *g_integ_late_eop_fault_gate) {
+        *g_integ_late_eop_label_va = *g_integ_late_eop_label_source;
+        g_integ_late_eop_label_va = NULL;
+        g_integ_late_eop_label_source = NULL;
+        g_integ_late_eop_fault_gate = NULL;
+    }
     return 0;
 }
 static uint64_t integ_mock_now_ns(void *ctx) {
@@ -2117,23 +2131,50 @@ static OPTI_TEST_NOINLINE void test_hotfix_gpu_drain_timeout_breaker_and_patch_r
         memset(&fpo, 0, sizeof(fpo));
         fpo.agc_release_mem  = integ_mock_stalled_release_mem;
         fpo.vo_submit_flip   = integ_mock_submit_flip;
-        fpo.vo_set_flip_rate = integ_mock_set_flip_rate;
+        fpo.vo_set_flip_rate = integ_mock_set_flip_rate_publish_late_eop;
         fpo.now_ns           = integ_mock_now_ns;
         fpo.sleep_us         = integ_mock_sleep_us;
 
         assert(opti_flip_pacer_init(&pacer, &fpc, &fpo) == 0);
         opti_flip_pacer_set_gen_buffers(&pacer, gbufs, 2u);
         opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X3, 0);
+        /* Publish the third EOP during the timeout handler, after its wait has
+         * already failed but before worker_done is committed. */
+        g_integ_late_eop_label_va = &label_mem;
+        g_integ_late_eop_label_source = &pacer.label_counter;
+        g_integ_late_eop_fault_gate = &pacer.gpu_fault_paused;
 
         /* 3 consecutive label timeouts: ZERO stale generated flips emitted; 3rd trips sticky pause! */
         for (i = 0u; i < 3u; ++i) {
+            if (i == 2u) {
+                /* Make the timeout handler's required flip-rate restore the
+                 * deterministic point where the late EOP becomes visible. */
+                pacer.flip_rate_unlocked = 1u;
+                pacer.last_handle = 5;
+            }
             assert(opti_flip_pacer_on_agc_set_flip(&pacer, dcb, 5, (int32_t)(i & 1u), 1, (int64_t)i, 0) != 0u);
             assert(opti_flip_pacer_step_worker(&pacer) == 1);
             opti_flip_pacer_get_stats(&pacer, &fst);
             assert(fst.label_timeouts == i + 1u);
             assert(fst.fg_flips_presented == 0u);
             assert(fst.real_flips_presented == i + 1u);
+            if (i < 2u) {
+                /* A timed-out EOP is not GPU retirement. */
+                assert(pacer.gpu_done_seq == 0u);
+                assert(pacer.gpu_pending_label != 0u);
+                assert(pacer.gpu_pending_seq == pacer.worker_done);
+            } else {
+                /* The just-completed EOP is reclaimed only after its worker
+                 * sequence publishes, even though it arrived after timeout. */
+                assert(label_mem == pacer.label_counter);
+                assert(pacer.gpu_pending_label == 0u);
+                assert(pacer.gpu_pending_seq == 0u);
+                assert(pacer.gpu_done_seq == pacer.worker_done);
+            }
         }
+        g_integ_late_eop_label_va = NULL;
+        g_integ_late_eop_label_source = NULL;
+        g_integ_late_eop_fault_gate = NULL;
         assert(pacer.gpu_fault_paused == 1);
         assert(pacer.lag_paused == 1);
         assert(opti_flip_pacer_is_active(&pacer) == 0);
@@ -2154,6 +2195,8 @@ static OPTI_TEST_NOINLINE void test_hotfix_gpu_drain_timeout_breaker_and_patch_r
             assert(opti_flip_pacer_on_agc_set_flip(&pacer, dcb, 5, 0, 1, 99, 0) != 0u);
             assert(g_integ_orig_flips == orig_before + 1u);
         }
+
+        assert(pacer.gpu_fault_paused == 1);
 
         /* Explicit OFF -> ON toggle MUST reset sticky latch cleanly! */
         opti_flip_pacer_set_enabled(&pacer, 0, (uint32_t)OPTI_FG_MULT_X3, 0);
