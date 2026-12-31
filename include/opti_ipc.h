@@ -30,7 +30,7 @@ extern "C" {
 #define OPTI_IPC_VERSION       5u
 
 #define OPTI_BOOTSTRAP_MAGIC   UINT64_C(0x31544F42354D5250) /* "PRM5BOT1" */
-#define OPTI_BOOTSTRAP_VERSION 4u
+#define OPTI_BOOTSTRAP_VERSION 5u
 
 /* =========================================================================
  * Daemon & In-Game Lifecycle States
@@ -613,6 +613,9 @@ typedef struct OptiModuleBootstrap {
     uint64_t pssr_size_got_va;         /* libScePsml_mfsr2 size query */
     uint64_t pssr_write_got_va;        /* libScePsml_mfsr2 command write */
     uint64_t fn_agc_submit_dcb;           /* Pre-resolved sceAgcDriverSubmitDcb VA */
+    uint64_t fn_agc_submit_multi_dcb;     /* Pre-resolved sceAgcDriverSubmitMultiDcbs VA */
+    uint64_t fn_agc_submit_command_buffer; /* Pre-resolved sceAgcDriverSubmitCommandBuffer VA */
+    uint64_t fn_agc_submit_multi_command_buffers; /* Pre-resolved multi-command-buffer VA */
     uint64_t fn_agc_suspend_point;        /* Pre-resolved sceAgcSuspendPoint VA */
     uint64_t agc_submit_multi_dcb_got_va; /* sceAgcDriverSubmitMultiDcbs (6UzEidRZwkg) */
     uint64_t agc_submit_multi_acb_got_va; /* sceAgcDriverSubmitMultiAcbs (HF3YllT3mXU) */

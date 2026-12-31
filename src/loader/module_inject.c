@@ -6020,6 +6020,48 @@ int opti_injector_attach(OptiInjectSession         *sess,
         if (boot_mut.fn_agc_submit_dcb == 0u) {
             boot_mut.fn_agc_submit_dcb  = resolve_ps5_nid_libs(pid, k_ps5_agc, 2u, "UglJIZjGssM");
         }
+        boot_mut.fn_agc_submit_multi_dcb =
+            resolve_ps5_sym_libs(pid, k_ps5_agcd, 2u, "sceAgcDriverSubmitMultiDcbs");
+        if (boot_mut.fn_agc_submit_multi_dcb == 0u) {
+            boot_mut.fn_agc_submit_multi_dcb =
+                resolve_ps5_nid_libs(pid, k_ps5_agcd, 2u, "6UzEidRZwkg");
+        }
+        if (boot_mut.fn_agc_submit_multi_dcb == 0u) {
+            boot_mut.fn_agc_submit_multi_dcb =
+                resolve_ps5_sym_libs(pid, k_ps5_agc, 2u, "sceAgcDriverSubmitMultiDcbs");
+        }
+        if (boot_mut.fn_agc_submit_multi_dcb == 0u) {
+            boot_mut.fn_agc_submit_multi_dcb =
+                resolve_ps5_nid_libs(pid, k_ps5_agc, 2u, "6UzEidRZwkg");
+        }
+        boot_mut.fn_agc_submit_command_buffer =
+            resolve_ps5_sym_libs(pid, k_ps5_agcd, 2u, "sceAgcDriverSubmitCommandBuffer");
+        if (boot_mut.fn_agc_submit_command_buffer == 0u) {
+            boot_mut.fn_agc_submit_command_buffer =
+                resolve_ps5_nid_libs(pid, k_ps5_agcd, 2u, "b4fpgH5ZXxQ");
+        }
+        if (boot_mut.fn_agc_submit_command_buffer == 0u) {
+            boot_mut.fn_agc_submit_command_buffer =
+                resolve_ps5_sym_libs(pid, k_ps5_agc, 2u, "sceAgcDriverSubmitCommandBuffer");
+        }
+        if (boot_mut.fn_agc_submit_command_buffer == 0u) {
+            boot_mut.fn_agc_submit_command_buffer =
+                resolve_ps5_nid_libs(pid, k_ps5_agc, 2u, "b4fpgH5ZXxQ");
+        }
+        boot_mut.fn_agc_submit_multi_command_buffers =
+            resolve_ps5_sym_libs(pid, k_ps5_agcd, 2u, "sceAgcDriverSubmitMultiCommandBuffers");
+        if (boot_mut.fn_agc_submit_multi_command_buffers == 0u) {
+            boot_mut.fn_agc_submit_multi_command_buffers =
+                resolve_ps5_nid_libs(pid, k_ps5_agcd, 2u, "Fj7r9EHzF38");
+        }
+        if (boot_mut.fn_agc_submit_multi_command_buffers == 0u) {
+            boot_mut.fn_agc_submit_multi_command_buffers =
+                resolve_ps5_sym_libs(pid, k_ps5_agc, 2u, "sceAgcDriverSubmitMultiCommandBuffers");
+        }
+        if (boot_mut.fn_agc_submit_multi_command_buffers == 0u) {
+            boot_mut.fn_agc_submit_multi_command_buffers =
+                resolve_ps5_nid_libs(pid, k_ps5_agc, 2u, "Fj7r9EHzF38");
+        }
         boot_mut.fn_agc_suspend_point   = resolve_ps5_sym_libs(pid, k_ps5_agc, 2u, "sceAgcSuspendPoint");
         if (boot_mut.fn_agc_suspend_point == 0u) {
             boot_mut.fn_agc_suspend_point = resolve_ps5_nid_libs(pid, k_ps5_agc, 2u, "h9z6+0hEydk");

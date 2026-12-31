@@ -315,7 +315,7 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
         assert(strstr(OPTI_VERSION_STR, OPTI_BUILD_GIT_SHA) != NULL);
         assert(OPTI_VERSION_STR[strlen(OPTI_VERSION_STR) - 1u] == ')');
         assert(OPTI_IPC_VERSION == 5u);
-        assert(OPTI_BOOTSTRAP_VERSION == 4u);
+        assert(OPTI_BOOTSTRAP_VERSION == 5u);
         assert(OPTI_AUTO_DIAG_MAX_HOOKS == 20u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_DCB == 14u);
         assert(OPTI_DYNHOOK_AGC_SUBMIT_MULTI_ACB == 15u);
@@ -405,6 +405,9 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             b2.pssr_size_got_va        = UINT64_C(0x40010060);
             b2.pssr_write_got_va       = UINT64_C(0x40010068);
             b2.fn_agc_submit_dcb           = UINT64_C(0x80020000);
+            b2.fn_agc_submit_multi_dcb     = UINT64_C(0x80020018);
+            b2.fn_agc_submit_command_buffer = UINT64_C(0x80020020);
+            b2.fn_agc_submit_multi_command_buffers = UINT64_C(0x80020028);
             b2.fn_agc_suspend_point        = UINT64_C(0x80020010);
             b2.agc_submit_multi_dcb_got_va = UINT64_C(0x40010070);
             b2.agc_submit_multi_acb_got_va = UINT64_C(0x40010078);

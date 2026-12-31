@@ -1297,7 +1297,10 @@ static int module_detect_host_uses_agc(const OptiModuleBootstrap *boot) {
     }
     if (boot->console_model == (uint32_t)OPTI_CONSOLE_BASE &&
         opti_module_is_gta_vi_title(boot->title_id, boot->console_model) &&
-        boot->fn_agc_submit_dcb != 0u) {
+        (boot->fn_agc_submit_dcb != 0u ||
+         boot->fn_agc_submit_multi_dcb != 0u ||
+         boot->fn_agc_submit_command_buffer != 0u ||
+         boot->fn_agc_submit_multi_command_buffers != 0u)) {
         return 1;
     }
     return (module_got_slot_is_bound(boot->agc_dcb_flip_got_va,         boot->eboot_base, boot->eboot_size) ||
@@ -1746,6 +1749,12 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
             if (m->boot_copy.console_model == (uint32_t)OPTI_CONSOLE_BASE &&
                 m->gpu.gta_vi_fg) {
                 m->adapter_ctx.agc_submit_dcb_fn_va = m->boot_copy.fn_agc_submit_dcb;
+                m->adapter_ctx.agc_submit_multi_dcb_fn_va =
+                    m->boot_copy.fn_agc_submit_multi_dcb;
+                m->adapter_ctx.agc_submit_command_buffer_fn_va =
+                    m->boot_copy.fn_agc_submit_command_buffer;
+                m->adapter_ctx.agc_submit_multi_command_buffers_fn_va =
+                    m->boot_copy.fn_agc_submit_multi_command_buffers;
             }
             m->adapter_ctx.gnm_submit_cb_got_va        = m->boot_copy.gnm_submit_cb_got_va;
             m->adapter_ctx.pssr_size_got_va      = m->boot_copy.pssr_size_got_va;

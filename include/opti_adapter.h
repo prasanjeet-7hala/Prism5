@@ -367,6 +367,10 @@ typedef struct OptiAdapterContext {
     /* Optional in-process AGC SubmitDcb entrypoint; GTA Base uses this to cover
      * callers in game modules whose imports are not present in eboot's GOT. */
     uint64_t agc_submit_dcb_fn_va;
+    /* Matching process-wide submit entrypoints; zero when the firmware omits them. */
+    uint64_t agc_submit_multi_dcb_fn_va;
+    uint64_t agc_submit_command_buffer_fn_va;
+    uint64_t agc_submit_multi_command_buffers_fn_va;
 } OptiAdapterContext;
 
 typedef struct OptiAdapter {

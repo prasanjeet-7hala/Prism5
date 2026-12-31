@@ -1235,6 +1235,39 @@ static OPTI_TEST_NOINLINE void test_adapter_manager_routing(void) {
 }
 
 /* =========================================================================
+ * Test 10b: Process-Wide AGC Submit Route Detection
+ * ========================================================================= */
+static OPTI_TEST_NOINLINE void test_probe_detects_processwide_submit_routes(void) {
+    const OptiAdapter *probe = opti_adapter_probe_get();
+    OptiAdapterContext ctx;
+    int confidence;
+
+    assert(probe != NULL && probe->detect != NULL);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.console_model = (uint32_t)OPTI_CONSOLE_BASE;
+
+    ctx.agc_submit_dcb_fn_va = UINT64_C(0x80020000);
+    confidence = 0;
+    assert(probe->detect(&ctx, &confidence) == 0 && confidence == 55);
+
+    ctx.agc_submit_dcb_fn_va = 0u;
+    ctx.agc_submit_multi_dcb_fn_va = UINT64_C(0x80020018);
+    confidence = 0;
+    assert(probe->detect(&ctx, &confidence) == 0 && confidence == 55);
+
+    ctx.agc_submit_multi_dcb_fn_va = 0u;
+    ctx.agc_submit_command_buffer_fn_va = UINT64_C(0x80020020);
+    confidence = 0;
+    assert(probe->detect(&ctx, &confidence) == 0 && confidence == 55);
+
+    ctx.agc_submit_command_buffer_fn_va = 0u;
+    ctx.agc_submit_multi_command_buffers_fn_va = UINT64_C(0x80020028);
+    confidence = 0;
+    assert(probe->detect(&ctx, &confidence) == 0 && confidence == 55);
+    printf("[PASS] test_probe_detects_processwide_submit_routes\n");
+}
+
+/* =========================================================================
  * Test 11: Embedded Profiles Integrity & Universal Wildcard Fallback
  * ========================================================================= */
 static OPTI_TEST_NOINLINE void test_embedded_profiles_integrity_and_wildcard_fallback(void) {
@@ -12380,6 +12413,7 @@ int main(void) {
     test_ue_cvar_scanner_and_drs();
     test_dcb_probe_pm4_and_classifier();
     test_adapter_manager_routing();
+    test_probe_detects_processwide_submit_routes();
     test_embedded_profiles_integrity_and_wildcard_fallback();
     test_x86_instruction_decoder();
     test_x86_trampoline_relocation();
