@@ -46,6 +46,40 @@
 #define OPTI_TEST_NOINLINE
 #endif
 
+static uint8_t *test_alloc_code_fixture(size_t bytes, size_t *map_size_out) {
+    long page_size_l;
+    size_t page_size;
+    size_t map_size;
+    uint8_t *mapping;
+    if (!map_size_out || bytes == 0u) {
+        return NULL;
+    }
+    page_size_l = sysconf(_SC_PAGESIZE);
+    page_size = page_size_l > 0 ? (size_t)page_size_l : 4096u;
+    if (bytes > SIZE_MAX - (page_size - 1u)) {
+        return NULL;
+    }
+    map_size = ((bytes + page_size - 1u) / page_size) * page_size;
+    mapping = (uint8_t *)mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        return NULL;
+    }
+    *map_size_out = map_size;
+    return mapping;
+}
+
+static void test_seal_code_fixture(uint8_t *mapping, size_t map_size) {
+#if defined(__linux__) && defined(__x86_64__) && !defined(__PROSPERO__)
+    /* Live host trampolines must see the synthetic target in an executable VMA. */
+    assert(mapping != NULL && map_size != 0u);
+    assert(mprotect(mapping, map_size, PROT_READ | PROT_EXEC) == 0);
+#else
+    (void)mapping;
+    (void)map_size;
+#endif
+}
+
 /* =========================================================================
  * Helper: Build a Valid 8-Dword GFX10 2D Image Resource T# Descriptor
  * ========================================================================= */
@@ -1200,21 +1234,12 @@ static OPTI_TEST_NOINLINE void test_adapter_manager_routing(void) {
     assert(fabsf(sp - 67.0f) < 0.01f);
 
     /* Case B: Jedi: Survivor on Base PS5 (NO PSSR, has FSR2 + UE4) -> cascades to FSR2 + UE DRS! */
-    {
-        const long page_size = sysconf(_SC_PAGESIZE);
-        const size_t page = page_size > 0 ? (size_t)page_size : 4096u;
-        base_eboot_map_size = ((4096u + page - 1u) / page) * page;
-    }
-    base_eboot = (uint8_t *)mmap(NULL, base_eboot_map_size, PROT_READ | PROT_WRITE,
-                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    assert(base_eboot != MAP_FAILED);
+    base_eboot = test_alloc_code_fixture(4096u, &base_eboot_map_size);
+    assert(base_eboot != NULL);
     memset(base_eboot, 0x90, 4096u);
     memcpy(base_eboot + 0x200u, fsr2_prologue, sizeof(fsr2_prologue));
     (void)write_utf16le(base_eboot + 0x400u, "r.ScreenPercentage");
-#if defined(__linux__) && defined(__x86_64__) && !defined(__PROSPERO__)
-    /* FSR2's real trampoline correctly requires an executable target. */
-    assert(mprotect(base_eboot, base_eboot_map_size, PROT_READ | PROT_EXEC) == 0);
-#endif
+    test_seal_code_fixture(base_eboot, base_eboot_map_size);
     opti_ue_bind_live_cvars(&sp, &dmin, &dmax, NULL);
     ctx.eboot_base    = (uint64_t)(uintptr_t)base_eboot;
     ctx.eboot_size    = 4096u;
@@ -1992,7 +2017,8 @@ static OPTI_TEST_NOINLINE void test_repeated_attach_detach_and_malformed_safety(
 
     /* 2. adapter_fsr: repeated install/re-install/uninstall + malformed dispatch descriptors */
     {
-        uint8_t             eboot[512];
+        uint8_t            *eboot;
+        size_t              eboot_map_size;
         const uint8_t       fsr3_pro[] = {
             0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
             0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xEC,
@@ -2003,11 +2029,14 @@ static OPTI_TEST_NOINLINE void test_repeated_attach_detach_and_malformed_safety(
         OptiAdapterContext  ctx;
         OptiFfxDispatchDesc bad;
 
-        memset(eboot, 0x90, sizeof(eboot));
+        eboot = test_alloc_code_fixture(512u, &eboot_map_size);
+        assert(eboot != NULL);
+        memset(eboot, 0x90, 512u);
         memcpy(eboot + 64u, fsr3_pro, sizeof(fsr3_pro));
+        test_seal_code_fixture(eboot, eboot_map_size);
         memset(&ctx, 0, sizeof(ctx));
         ctx.eboot_base = (uint64_t)(uintptr_t)eboot;
-        ctx.eboot_size = sizeof(eboot);
+        ctx.eboot_size = 512u;
 
         /* Repeated install -> re-install -> uninstall -> uninstall -> re-install -> uninstall */
         assert(fsr->install(&ctx) == 0);
@@ -2034,6 +2063,7 @@ static OPTI_TEST_NOINLINE void test_repeated_attach_detach_and_malformed_safety(
         bad.color.tsharp[3] = (3u << 28) | 0x00B00FACu; /* invalid 1D/buffer img_type=3 */
         assert(opti_fsr_validate_dispatch_desc(&bad) < 0);
         assert(opti_fsr_validate_dispatch_desc(NULL) < 0);
+        assert(munmap(eboot, eboot_map_size) == 0);
     }
 
     /* 3. adapter_ue: NaN/Inf DRS safety + repeated install/uninstall + invalid pointer guard */
