@@ -5047,10 +5047,12 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     const int gta_recycled_append = late_cursor == 16;
     const int gta_missing_append_buffers = late_cursor == 17;
     const int gta_unverified_inline_append = late_cursor == 18;
+    const int gta_invalid_head_append = late_cursor == 19;
     const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers ||
-                              gta_unverified_inline_append;
+                              gta_unverified_inline_append || gta_invalid_head_append;
     if (native_cursor_return) late_cursor = 0;
-    if (gta_delayed_probe || gta_missing_append_buffers || gta_unverified_inline_append) {
+    if (gta_delayed_probe || gta_missing_append_buffers || gta_unverified_inline_append ||
+        gta_invalid_head_append) {
         late_cursor = 0;
     }
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
@@ -5221,7 +5223,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(g_mock_vo.orig_calls == 3u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
     } else if (!gta_delayed_probe && !gta_missing_append_buffers &&
-               !gta_unverified_inline_append) {
+               !gta_unverified_inline_append && !gta_invalid_head_append) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
@@ -5395,7 +5397,17 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     cb.up = &dcb_buf[0];
     if (lazy_open) memset(&cb, 0, sizeof(cb));
     g_vrr_env.now_ns += UINT64_C(34000000);
-    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) != 0u);
+    if (gta_invalid_head_append) {
+        const uint32_t native_before = g_mock_vo.orig_calls;
+        pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
+        pbz_switch_on_flip = NULL;
+        cb.up = NULL;
+        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) ==
+               (uint64_t)(uintptr_t)(dcb_buf + 4));
+        assert(g_mock_vo.orig_calls == native_before + 1u);
+    } else {
+        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) != 0u);
+    }
     if (gta_unverified_inline_append) {
         assert(pacer.vo_submit_ready == 1u && pacer.rt_append_state == 0u);
         assert(pacer.rt_append_match_va == 0u && !pacer.rt_append_active);
@@ -5412,10 +5424,11 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(pbz_lazy_opens == 2u);
         pbz_lazy_chunk = NULL;
     }
-    assert(pacer.rt_append_match_va == (uint64_t)(uintptr_t)&dcb_buf[0]);
+    assert(pacer.rt_append_match_va == (uint64_t)(uintptr_t)(
+               gta_invalid_head_append ? dcb_buf + 4 : dcb_buf));
     assert(pacer.rt_append_active == 1u);
     assert(pacer.diag_fg_fallback_used == 1u);
-    assert(cb.up == &dcb_buf[8]); /* Only opening 8w CB-flush in small DCB; closing label is in appended IB1! */
+    assert(cb.up == &dcb_buf[8]); /* Only opening 8w CB-flush in the game DCB; closing label is in appended IB1. */
 
     if (gta_recycled_append) {
         const uint32_t staged_label = pacer.last_fg_gpu_label;
@@ -5503,7 +5516,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     opti_flip_pacer_get_stats(&pacer, &fst);
     assert(fst.fg_flips_presented == 1u);
     assert(fst.flip_fg_injected == 1u);
-    if (gta_delayed_probe) {
+    if (gta_delayed_probe || gta_invalid_head_append) {
         /* The remaining assertions cover the Wukong idle and append-failure paths. */
         goto cleanup_rt_append;
     }
@@ -6722,6 +6735,9 @@ int main(void) {
     /* Verify that an in-range native SetFlip packet refines the pre-call cursor. */
     test_small_dcb_render_thread_ib1_append(14);
     test_small_dcb_render_thread_ib1_append(15);
+    /* GTA: after the append route is verified, stage against the native SetFlip
+     * packet when the callback has no valid DCB head. */
+    test_small_dcb_render_thread_ib1_append(19);
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);

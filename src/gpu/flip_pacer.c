@@ -5590,6 +5590,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     int       swap_mode;
     int       prod_locked   = 0;
     int       use_rt_append = 0;
+    int       rt_append_native_marker = 0;
     uint32_t  rt_room_words = 0u;
     uint32_t *pbz_flush = NULL;
     uint32_t  pbz_owner = 0u;
@@ -6020,6 +6021,21 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     }
                 }
 
+                /* GTA can return a present packet even when SetFlip's DCB head
+                 * is not readable yet. Once SubmitDcb has verified the append
+                 * route, use that exact returned packet as the marker and append
+                 * the staged FG IB after its DCB. This recovers small/empty-head
+                 * presents without writing into an invalid game command buffer. */
+                if (!use_rt_append && gta_lsfg_x2 && rcode == 4u && st_app == 2u &&
+                    (!cb_chk->bottom || !cb_chk->up || !cb_chk->down || !cb_chk->top) &&
+                    __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) == 0u &&
+                    __atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE) && orig_fn) {
+                    use_rt_append = 1;
+                    rt_room_words = 0u;
+                    rt_append_native_marker = 1;
+                    p->consec_small_dcb_rejects = 0u;
+                }
+
                 if (!use_rt_append) {
                     if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
                         (uint32_t)OPTI_FG_LSFG) {
@@ -6203,7 +6219,13 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     {
         OptiAgcCbHead *const cb_pre       = (OptiAgcCbHead *)dcb;
         uint32_t            *pre_flush_up = (use_rt_append && cb_pre) ? cb_pre->up : NULL;
-        if (pbz_flush) {
+        if (rt_append_native_marker) {
+            /* The packet is the exact SetFlip return value for this frame. The
+             * verified SubmitDcb hook will append FG after the packet's DCB. */
+            flush = (uint32_t *)(uintptr_t)(orig_fn
+                ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9)
+                : 0u);
+        } else if (pbz_flush) {
             /* Backpressure can sleep. Do not reuse the packet after a swap. */
             flush = pbz_owner == __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) &&
                     !__atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) &&
@@ -6225,9 +6247,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
             __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
             pacer_lsfg_retire_claim(p, lsfg_gen);
-            return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
+            return rt_append_native_marker ? (uint64_t)(uintptr_t)flush
+                                           : (orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode,
+                                                                flip_arg, r9) : 0u);
         }
-        if (use_rt_append && cb_pre && pre_flush_up &&
+        if (use_rt_append && !rt_append_native_marker && cb_pre && pre_flush_up &&
             (flush < cb_pre->bottom || flush >= cb_pre->down)) {
             flush = pre_flush_up;
         }
@@ -6296,6 +6320,19 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             }
         }
 
+        /* No generation is ready (or this is the warm-up/menu frame). The
+         * native SetFlip has already run to produce the marker, so pass that
+         * packet through once instead of calling it a second time below. */
+        if (rt_append_native_marker && inj_rc != 3) {
+            if (prod_locked) {
+                __atomic_store_n(&p->ring_prod_lock, 0u, __ATOMIC_RELEASE);
+            }
+            pacer_drain_before_passthrough(p);
+            __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
+            pacer_lsfg_retire_claim(p, lsfg_gen);
+            return (uint64_t)(uintptr_t)flush;
+        }
+
         /* 3. Closing bottom-of-pipe 32-bit GPU label (event=40, ctrl=0x30F: full GL2/GL1/GLV/GLM) AFTER FG compute.
          *    When inj_rc == 3 (render-thread IB1 append), the staged WB_ONION IB1 already ends with
          *    RELEASE_MEM(gpu_label_va, lbl), so skip emitting a duplicate label into `dcb`! */
@@ -6326,7 +6363,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             pacer_drain_before_passthrough(p);
             __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
             pacer_lsfg_retire_claim(p, lsfg_gen);
-            return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
+            return rt_append_native_marker ? (uint64_t)(uintptr_t)flush
+                                           : (orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode,
+                                                                flip_arg, r9) : 0u);
         }
 
         if (swap_mode && inj_rc == 1 && gbuf >= 0) {
