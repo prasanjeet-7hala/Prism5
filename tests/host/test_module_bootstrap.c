@@ -5573,8 +5573,11 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         g_vrr_env.gpu_label = target_lbl - 1u;
         g_vrr_env.deferred_append_ack_pacer = &pacer;
         g_vrr_env.deferred_append_ack_start_ns = g_vrr_env.now_ns;
-        g_vrr_env.deferred_append_ack_after_ns = UINT64_C(22000000);
-        g_vrr_env.deferred_gpu_done_after_ns = UINT64_C(129000000);
+        /* GTA's SubmitDcb acknowledgement can arrive after the old 120 ms
+         * GPU-label ceiling. It must get its own bounded wait before GPU time
+         * starts; the label below completes 110 ms after acceptance. */
+        g_vrr_env.deferred_append_ack_after_ns = UINT64_C(130000000);
+        g_vrr_env.deferred_gpu_done_after_ns = UINT64_C(240000000);
         g_vrr_env.deferred_gpu_label = target_lbl;
     }
 

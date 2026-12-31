@@ -115,6 +115,7 @@ typedef int32_t (*OptiPacerReleaseDirectFn)(int64_t, size_t);
 #define OPTI_PACER_VBLANK_60_NS    UINT64_C(16683333)
 #define OPTI_PACER_VBLANK_120_NS   UINT64_C(8341666)
 #define OPTI_PACER_LABEL_TIMEOUT   UINT64_C(120000000) /* 120 ms ceiling */
+#define OPTI_PACER_APPEND_ACK_TIMEOUT UINT64_C(500000000) /* 500 ms SubmitDcb acknowledgement ceiling */
 #define OPTI_PACER_BP_TIMEOUT      UINT64_C(20000000)  /* 20 ms hook back-pressure ceiling */
 #define OPTI_PACER_DRAIN_VBLANKS   120u
 #define OPTI_PACER_RT_APPEND_PENDING_MAX 12u
@@ -3318,10 +3319,12 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
                                    uint32_t       target_lbl,
                                    int           *waited_out) {
     uint64_t t_start;
+    uint64_t ack_start;
     uint64_t now;
     uint32_t first_lbl;
     int      append_slot = -1;
     int      append_submitted = 0;
+    int      append_ack_timed_out = 0;
 #ifdef __PROSPERO__
     uint32_t burst = 64u;
 #endif
@@ -3340,6 +3343,7 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
         *waited_out = 1;
     }
     t_start = pacer_now_ns(p);
+    ack_start = t_start;
     /* Render-thread append labels are reserved before the game reaches
      * SubmitDcb. Do not spend their GPU completion budget during that gap. */
     if (target_lbl != 0u && label_va == p->cfg.gpu_label_va) {
@@ -3359,6 +3363,11 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
             if (accepted_ns != 0u) {
                 t_start = accepted_ns;
                 append_submitted = 1;
+            } else {
+                /* Start the GPU-completion budget only after SubmitDcb returns
+                 * acceptance. The callback can arrive well after this worker
+                 * begins waiting for the reserved label. */
+                t_start = 0u;
             }
         }
     }
@@ -3391,10 +3400,20 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
             if (accepted_ns != 0u) {
                 t_start = accepted_ns;
                 append_submitted = 1;
+            } else {
+                now = pacer_now_ns(p);
+                if (now > ack_start && (now - ack_start) >= OPTI_PACER_APPEND_ACK_TIMEOUT) {
+                    append_ack_timed_out = 1;
+                } else {
+                    pacer_sleep_us(p, 100u);
+                    continue;
+                }
             }
         }
         now = pacer_now_ns(p);
-        if (now > t_start && (now - t_start) >= OPTI_PACER_LABEL_TIMEOUT) {
+        if (append_ack_timed_out ||
+            ((append_slot < 0 || append_submitted) && now > t_start &&
+             (now - t_start) >= OPTI_PACER_LABEL_TIMEOUT)) {
             const uint32_t cto =
                 __atomic_fetch_add(&p->consec_label_timeouts, 1u, __ATOMIC_ACQ_REL) + 1u;
             __atomic_fetch_add(&p->stat_label_timeouts, 1u, __ATOMIC_RELAXED);
