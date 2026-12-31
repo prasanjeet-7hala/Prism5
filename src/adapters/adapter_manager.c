@@ -109,7 +109,9 @@ static int opti_mgr_wants_live_dcb_over_pssr(const OptiAdapterContext *ctx) {
     has_dcb_got = ((ctx->agc_submit_dcb_got_va != 0u && (ctx->agc_submit_dcb_got_va & 7ull) == 0u) ||
                    (ctx->agc_submit_multi_dcb_got_va != 0u && (ctx->agc_submit_multi_dcb_got_va & 7ull) == 0u) ||
                    (ctx->agc_agr_submit_dcb_got_va != 0u && (ctx->agc_agr_submit_dcb_got_va & 7ull) == 0u) ||
-                   (ctx->agc_agr_submit_multi_dcb_got_va != 0u && (ctx->agc_agr_submit_multi_dcb_got_va & 7ull) == 0u));
+                   (ctx->agc_agr_submit_multi_dcb_got_va != 0u && (ctx->agc_agr_submit_multi_dcb_got_va & 7ull) == 0u) ||
+                   (ctx->agc_submit_dcb_fn_va != 0u &&
+                    ctx->console_model == (uint32_t)OPTI_CONSOLE_BASE));
     if (!has_dcb_got) {
         return 0;
     }

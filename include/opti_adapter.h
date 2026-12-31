@@ -364,6 +364,9 @@ typedef struct OptiAdapterContext {
     uint64_t pssr_write_got_va;
     void    *shared_state; /* OptiSharedState* for direct auto_diag reporting */
     uint32_t boot_flags;   /* OptiBootstrapFlags from resolved compat rules */
+    /* Optional in-process AGC SubmitDcb entrypoint; GTA Base uses this to cover
+     * callers in game modules whose imports are not present in eboot's GOT. */
+    uint64_t agc_submit_dcb_fn_va;
 } OptiAdapterContext;
 
 typedef struct OptiAdapter {

@@ -3486,6 +3486,41 @@ static OPTI_TEST_NOINLINE void test_agr_submit_dcb_got_routes(void) {
     printf("[PASS] test_agr_submit_dcb_got_routes\n");
 }
 
+static OPTI_TEST_NOINLINE void test_gta_submit_dcb_entrypoint_hook(void) {
+    typedef int64_t (*SubmitFn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    OptiAdapterContext ctx;
+    OptiConfig cfg;
+    SubmitFn submit;
+
+    opti_config_init_defaults(&cfg);
+    cfg.upscaler = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode = (uint32_t)OPTI_FG_OFF;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.title_id = "PPSA01547";
+    ctx.console_model = (uint32_t)OPTI_CONSOLE_BASE;
+    ctx.config = &cfg;
+    ctx.agc_submit_dcb_fn_va = (uint64_t)(uintptr_t)&fake_orig_submit_dcb;
+
+    opti_adapter_reset_registry();
+    opti_adapter_register_builtins();
+    opti_probe_reset_live_capture();
+    assert(opti_adapter_install_active(&ctx) == 0);
+    assert(opti_adapter_get_active() != NULL &&
+           opti_adapter_get_active()->kind == OPTI_ADAPTER_PROBE);
+    assert(strstr(opti_probe_adapter_last_diag(), "entry=1") != NULL);
+
+    g_mock_submit_calls = 0u;
+    g_mock_submit_last_desc = NULL;
+    submit = (SubmitFn)(uintptr_t)ctx.agc_submit_dcb_fn_va;
+    assert(submit(0u, 1u, 2u, 3u, 4u, 5u) == 0x42);
+    assert(g_mock_submit_calls == 1u);
+
+    opti_adapter_uninstall_active(&ctx);
+    assert(submit(0u, 1u, 2u, 3u, 4u, 5u) == 0x42);
+    assert(g_mock_submit_calls == 2u);
+    printf("[PASS] test_gta_submit_dcb_entrypoint_hook\n");
+}
+
 /* =========================================================================
  * Test 28: UE5 RDG Pooled 2720x1532 Sub-Rect Cluster (gx=322, gy=181),
  *          0x38 GBuffer Rejection, >65K-Word Tail Walk Cap, & 1-Time Forensic Log
@@ -12270,6 +12305,7 @@ static OPTI_TEST_NOINLINE void test_splice_role_alias_and_subdisplay_display_pas
 
 int main(void) {
     test_agr_submit_dcb_got_routes();
+    test_gta_submit_dcb_entrypoint_hook();
     test_title_id_validation();
     test_embedded_profiles_and_resolution();
     test_ini_roundtrip_and_malformed_patch();
