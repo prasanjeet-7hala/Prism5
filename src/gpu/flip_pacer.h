@@ -54,6 +54,7 @@ extern "C" {
 #define OPTI_FLIP_FG_MAX_BARRIERS    32u
 #define OPTI_FLIP_VO_SUBMIT_SLOTS    4u /* Covers queued x2 LSFG blocks while GPU labels retire */
 #define OPTI_FLIP_VO_SUBMIT_BYTES    (64u * 1024u) /* 64 KiB per slot (covers 4096 dwords + EOP label) */
+#define OPTI_FLIP_RT_APPEND_PROBE_SLOTS 8u /* GTA may queue several presents before submitting their DCBs */
 #define OPTI_FLIP_FPS_WINDOW         64u
 #define OPTI_FLIP_REG_SET_SEPARATE   3
 #define OPTI_FLIP_REG_START_SEPARATE 12
@@ -493,6 +494,7 @@ typedef struct OptiFlipPacer {
     volatile uint8_t    rt_append_pending_presents; /* Bounded GTA wait for a delayed SubmitDcb. */
     volatile uint32_t   pbz_probe_generation; /* swapchain owning the observed packet */
     volatile uint64_t   rt_append_probe_va;       /* Write VA observed in small present DCB during probe */
+    volatile uint64_t   rt_append_probe_vas[OPTI_FLIP_RT_APPEND_PROBE_SLOTS]; /* GTA delayed-submit probes */
     volatile uint64_t   rt_append_match_va;       /* Opening CB-flush VA in current present DCB awaiting submit */
     volatile uint64_t   rt_append_trace_frame_seq;/* SetFlip sequence that armed/staged the append marker. */
     volatile uint32_t   rt_append_trace_submit_misses; /* Bounded per-marker DCB miss samples for frame trace. */

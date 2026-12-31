@@ -1686,6 +1686,172 @@ static int pacer_rt_append_match_recycled(const OptiAgcCbHead *cb, uint64_t matc
     return base <= mark && mark < top && (!up || up <= mark);
 }
 
+static void pacer_gta_probe_clear(OptiFlipPacer *p) {
+    uint32_t i;
+    if (!p) {
+        return;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        __atomic_store_n(&p->rt_append_probe_vas[i], 0u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
+}
+
+static uint32_t pacer_gta_probe_count(OptiFlipPacer *p) {
+    uint32_t i;
+    uint32_t count = 0u;
+    if (!p) {
+        return 0u;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        if (__atomic_load_n(&p->rt_append_probe_vas[i], __ATOMIC_ACQUIRE) != 0u) {
+            ++count;
+        }
+    }
+    __atomic_store_n(&p->rt_append_probes, (uint8_t)count, __ATOMIC_RELEASE);
+    return count;
+}
+
+static int pacer_gta_probe_push(OptiFlipPacer *p, uint64_t probe_va) {
+    uint32_t i;
+    if (!p || probe_va == 0u ||
+        __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) != 1u) {
+        return 0;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        if (__atomic_load_n(&p->rt_append_probe_vas[i], __ATOMIC_ACQUIRE) == probe_va) {
+            __atomic_store_n(&p->rt_append_probe_va, probe_va, __ATOMIC_RELEASE);
+            (void)pacer_gta_probe_count(p);
+            return 1;
+        }
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        uint64_t expected = 0u;
+        if (!__atomic_compare_exchange_n(&p->rt_append_probe_vas[i], &expected, probe_va,
+                                         0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        /* The submit hook can confirm a probe while this SetFlip is returning.
+         * Do not leave a new address behind after verification completed. */
+        if (__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) != 1u) {
+            expected = probe_va;
+            (void)__atomic_compare_exchange_n(&p->rt_append_probe_vas[i], &expected, 0u,
+                                              0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            (void)pacer_gta_probe_count(p);
+            return 0;
+        }
+        __atomic_store_n(&p->rt_append_probe_va, probe_va, __ATOMIC_RELEASE);
+        (void)pacer_gta_probe_count(p);
+        return 1;
+    }
+    (void)pacer_gta_probe_count(p);
+    return 0;
+}
+
+static void pacer_gta_probe_refine(OptiFlipPacer *p,
+                                   uint64_t old_probe_va,
+                                   uint64_t actual_probe_va) {
+    uint32_t i;
+    int actual_exists = 0;
+    if (!p || old_probe_va == 0u || actual_probe_va == 0u || old_probe_va == actual_probe_va) {
+        return;
+    }
+    if (__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) != 1u) {
+        return;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        if (__atomic_load_n(&p->rt_append_probe_vas[i], __ATOMIC_ACQUIRE) == actual_probe_va) {
+            actual_exists = 1;
+            break;
+        }
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        uint64_t expected = old_probe_va;
+        if (__atomic_compare_exchange_n(&p->rt_append_probe_vas[i], &expected,
+                                        actual_exists ? 0u : actual_probe_va, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
+                __atomic_store_n(&p->rt_append_probe_va, actual_probe_va, __ATOMIC_RELEASE);
+                (void)pacer_gta_probe_count(p);
+            } else {
+                if (!actual_exists) {
+                    expected = actual_probe_va;
+                    (void)__atomic_compare_exchange_n(&p->rt_append_probe_vas[i], &expected,
+                                                      0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                }
+                (void)pacer_gta_probe_count(p);
+            }
+            return;
+        }
+    }
+}
+
+static uint64_t pacer_gta_probe_first(OptiFlipPacer *p) {
+    uint32_t i;
+    if (!p) {
+        return 0u;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        const uint64_t probe = __atomic_load_n(&p->rt_append_probe_vas[i], __ATOMIC_ACQUIRE);
+        if (probe != 0u) {
+            return probe;
+        }
+    }
+    return 0u;
+}
+
+static int pacer_gta_probe_match_submit(OptiFlipPacer *p,
+                                        uint64_t dcb_va,
+                                        uint64_t dcb_end,
+                                        uint64_t *matched_va_out) {
+    uint32_t i;
+    if (!p || dcb_va == 0u || dcb_end <= dcb_va) {
+        return 0;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        uint64_t probe = __atomic_load_n(&p->rt_append_probe_vas[i], __ATOMIC_ACQUIRE);
+        if (probe >= dcb_va && probe < dcb_end &&
+            __atomic_compare_exchange_n(&p->rt_append_probe_vas[i], &probe, 0u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (matched_va_out) {
+                *matched_va_out = probe;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pacer_gta_probe_prune_recycled(OptiFlipPacer *p,
+                                           uintptr_t base,
+                                           uintptr_t limit,
+                                           uintptr_t up,
+                                           int check_up) {
+    uint32_t i;
+    if (!p || base == 0u || limit <= base) {
+        return;
+    }
+    for (i = 0u; i < OPTI_FLIP_RT_APPEND_PROBE_SLOTS; ++i) {
+        uint64_t probe = __atomic_load_n(&p->rt_append_probe_vas[i], __ATOMIC_ACQUIRE);
+        if (probe >= base && probe < limit && (!check_up || up <= probe)) {
+            (void)__atomic_compare_exchange_n(&p->rt_append_probe_vas[i], &probe, 0u,
+                                              0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+    }
+    if (pacer_gta_probe_count(p) == 0u) {
+        uint8_t expected = 1u;
+        if (__atomic_compare_exchange_n(&p->rt_append_state, &expected, 0u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
+        }
+    } else {
+        __atomic_store_n(&p->rt_append_probe_va, pacer_gta_probe_first(p), __ATOMIC_RELEASE);
+    }
+}
+
 static void pacer_reset_rt_append(OptiFlipPacer *p) {
     if (!p) {
         return;
@@ -1694,6 +1860,7 @@ static void pacer_reset_rt_append(OptiFlipPacer *p) {
     __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->rt_append_need_bufs, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+    pacer_gta_probe_clear(p);
     pacer_cancel_unclaimed_rt_append(p);
     __atomic_store_n(&p->rt_append_ib_va, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->rt_append_ib_words, 0u, __ATOMIC_RELEASE);
@@ -5954,6 +6121,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+                pacer_gta_probe_clear(p);
                 __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELAXED);
                 __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
             }
@@ -6076,16 +6244,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t up = (uintptr_t)cb_chk->up;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
-                    const uint64_t probe = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
-                    if (probe != 0u && base <= probe && probe < top && up <= probe &&
-                        ((base | up | top | (uintptr_t)probe) & 3u) == 0u &&
+                    if (((base | up | top) & 3u) == 0u && top > base &&
                         top - base <= (1u << 22)) {
-                        __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
-                        __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
-                        __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELAXED);
-                        __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELAXED);
-                        __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
-                        st_app = 0u;
+                        pacer_gta_probe_prune_recycled(p, base, top, up, 1);
+                        st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
                     }
                 }
                 /* A later present can reuse the same allocation with its cursor
@@ -6097,15 +6259,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t probe = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
-                    if (base <= probe && probe < top && top - base <= (1u << 22)) {
+                    if (gta_lsfg_x2 && base && top > base && top - base <= (1u << 22)) {
+                        pacer_gta_probe_prune_recycled(p, base, top, 0u, 0);
+                        st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
+                    } else if (base <= probe && probe < top && top - base <= (1u << 22)) {
                         __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
-                        if (gta_lsfg_x2) {
-                            __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELAXED);
-                            __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELAXED);
-                            __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
-                            st_app = 0u;
-                        }
                         /* Pro and Base x3 otherwise enter permanent failure on
                          * the first usable gameplay cursor. Replace only the
                          * discarded fourth sample once per probe lifecycle.
@@ -6134,7 +6293,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 }
                 /* A missing head separates present batches. Discard only
                  * unverified probes. Never retry a failed allocation or submission. */
-                if (append_x2_probe && st_app == 1u &&
+                if (append_x2_probe && !gta_lsfg_x2 && st_app == 1u &&
                     __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) >= 4u &&
                     (rcode == 4u || (can_append &&
                      __atomic_load_n(&p->pbz_last_probe_late, __ATOMIC_ACQUIRE)))) {
@@ -6149,6 +6308,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     ((rcode == 4u && (st_app == 4u || (gta_lsfg_x2 && st_app == 5u))) ||
                      (can_append && st_app == 5u))) {
                     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+                    pacer_gta_probe_clear(p);
                     __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
@@ -6162,6 +6322,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     p->consec_small_dcb_rejects >= 120u) {
                     uint8_t expected = 6u;
                     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+                    pacer_gta_probe_clear(p);
                     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
                     if (__atomic_compare_exchange_n(&p->rt_append_state, &expected, 0u, 0,
@@ -6170,8 +6331,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         st_app = 0u;
                     }
                 }
-                if (can_append && (st_app == 0u || (st_app == 1u && !gta_lsfg_x2))) {
-                    if (__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u) {
+                if (can_append && (st_app == 0u ||
+                    (st_app == 1u && (!gta_lsfg_x2 ||
+                     pacer_gta_probe_count(p) < OPTI_FLIP_RT_APPEND_PROBE_SLOTS)))) {
+                    const uint32_t probe_limit = gta_lsfg_x2
+                        ? OPTI_FLIP_RT_APPEND_PROBE_SLOTS : 4u;
+                    if (__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < probe_limit) {
                         const uint64_t probe_before = (uint64_t)(uintptr_t)cb_chk->up;
                         if (p->cfg.pbz_base || p->cfg.pbz_pro || p->cfg.gta_vi_base) {
                             __atomic_store_n(&p->pbz_probe_generation, __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -6181,7 +6346,13 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
                         __atomic_store_n(&p->rt_append_trace_submit_misses, 0u, __ATOMIC_RELEASE);
-                        __atomic_fetch_add(&p->rt_append_probes, 1u, __ATOMIC_RELAXED);
+                        if (gta_lsfg_x2) {
+                            /* Track the pre-call cursor immediately. SetFlip's
+                             * returned packet is only a refinement when valid. */
+                            (void)pacer_gta_probe_push(p, probe_before);
+                        } else {
+                            __atomic_fetch_add(&p->rt_append_probes, 1u, __ATOMIC_RELAXED);
+                        }
                         __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
                         p->consec_no_gen_flips = 0u;
                         pacer_drain_before_passthrough(p);
@@ -6222,13 +6393,19 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                             if (packet_shape_ok &&
                                 __atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE) &&
                                 __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
-                                uint64_t expected = probe_before;
-                                /* Some AGC versions return the actual SetFlip packet address.
-                                 * Prefer it when it points into the written part of this CB;
-                                 * otherwise retain the pre-call cursor. */
-                                (void)__atomic_compare_exchange_n(&p->rt_append_probe_va, &expected,
-                                                                  (uint64_t)packet_va, 0,
-                                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                                if (gta_lsfg_x2) {
+                                    /* Keep each still-live present packet until its delayed
+                                     * submit arrives; a later SetFlip must not replace it. */
+                                    pacer_gta_probe_refine(p, probe_before, (uint64_t)packet_va);
+                                } else {
+                                    uint64_t expected = probe_before;
+                                    /* Some AGC versions return the actual SetFlip packet address.
+                                     * Prefer it when it points into the written part of this CB;
+                                     * otherwise retain the pre-call cursor. */
+                                    (void)__atomic_compare_exchange_n(&p->rt_append_probe_va, &expected,
+                                                                      (uint64_t)packet_va, 0,
+                                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                                }
                             }
                             {
                                 const uint32_t diag_i = __atomic_fetch_add(&g_rt_append_cursor_logs, 1u,
@@ -6253,22 +6430,6 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_need_bufs, 0u, __ATOMIC_RELEASE);
                     st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
-                }
-
-                /* A GTA SubmitDcb can arrive one or more presents after
-                 * SetFlip. Keep the first exact packet address instead of
-                 * replacing it with each newer frame; age the probe for four
-                 * small presents, then allow the retry state machine to arm
-                 * a fresh address. */
-                if (gta_lsfg_x2 && st_app == 1u) {
-                    uint8_t probes = __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED);
-                    if (probes < 4u) {
-                        probes = (uint8_t)__atomic_add_fetch(&p->rt_append_probes, 1u,
-                                                            __ATOMIC_RELAXED);
-                        if (probes >= 4u) {
-                            __atomic_store_n(&p->pbz_last_probe_late, 1u, __ATOMIC_RELEASE);
-                        }
-                    }
                 }
 
                 if (can_append && st_app == 2u) {
@@ -6378,8 +6539,11 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) == 0u &&
                         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3;
                     if ((append_x2_probe || pro_first) && rcode == 4u &&
-                        (st_app == 0u || (st_app == 1u && !gta_lsfg_x2)) && orig_fn &&
-                        __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u && p->ops.dmem_alloc &&
+                        (st_app == 0u || (st_app == 1u &&
+                         (!gta_lsfg_x2 ||
+                          pacer_gta_probe_count(p) < OPTI_FLIP_RT_APPEND_PROBE_SLOTS))) && orig_fn &&
+                        __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) <
+                            (gta_lsfg_x2 ? OPTI_FLIP_RT_APPEND_PROBE_SLOTS : 4u) && p->ops.dmem_alloc &&
                         (!cb_chk->bottom || !cb_chk->up || !cb_chk->down) &&
                         (uint64_t)(min_w + 17u) * sizeof(uint32_t) <= pacer_vo_submit_need_bytes(p)) {
                         const uint32_t owner = __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE);
@@ -6427,15 +6591,26 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                             pacer_trace_event(p, &trace);
                         }
                         if (packet_ready) {
-                            /* SubmitDcb must independently confirm this address.
-                             * Actual FG still requires a valid head on a later flip. */
-                            if (__atomic_fetch_add(&p->rt_append_probes, 1u, __ATOMIC_RELAXED) == 3u || pro_first) {
-                                /* The very next frame may already have a usable head.
-                                 * Do not require a fifth missing head to notice it. */
-                                __atomic_store_n(&p->pbz_last_probe_late, 1u, __ATOMIC_RELEASE);
+                            if (gta_lsfg_x2) {
+                                /* This path begins in state 0 when SetFlip has no
+                                 * readable head. Publish the collecting state before
+                                 * queueing the returned native packet. */
+                                __atomic_store_n(&p->rt_append_state, 1u, __ATOMIC_RELEASE);
+                                __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
+                                (void)pacer_gta_probe_push(p, packet);
+                            } else {
+                                /* SubmitDcb must independently confirm this address.
+                                 * Actual FG still requires a valid head on a later flip. */
+                                if (__atomic_fetch_add(&p->rt_append_probes, 1u,
+                                                       __ATOMIC_RELAXED) == 3u || pro_first) {
+                                    /* The very next frame may already have a usable head.
+                                     * Do not require a fifth missing head to notice it. */
+                                    __atomic_store_n(&p->pbz_last_probe_late, 1u,
+                                                     __ATOMIC_RELEASE);
+                                }
+                                __atomic_store_n(&p->rt_append_probe_va, packet, __ATOMIC_RELEASE);
                             }
                             __atomic_store_n(&p->pbz_probe_generation, owner, __ATOMIC_RELEASE);
-                            __atomic_store_n(&p->rt_append_probe_va, packet, __ATOMIC_RELEASE);
                             __atomic_store_n(&p->rt_append_state, 1u, __ATOMIC_RELEASE);
                             __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
                             __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
@@ -7903,13 +8078,26 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
     }
     st = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
     if (st == 1u) {
-        const uint64_t probe_va = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
+        uint64_t probe_va = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
+        const int gta_probe = p->cfg.gta_vi_base != 0u &&
+            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+            __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+        int matched = 0;
+        if (gta_probe) {
+            probe_va = pacer_gta_probe_first(p);
+            if (probe_va == 0u) {
+                return -1;
+            }
+            matched = pacer_gta_probe_match_submit(p, dcb_va, dcb_end, &probe_va);
+        } else {
+            matched = (probe_va >= dcb_va && probe_va < dcb_end) ? 1 : 0;
+        }
         if (probe_va == 0u) {
             return -1;
         }
         /* Only accept a probe address inside this submitted DCB. The end is
          * exclusive; an exact one-past-end cursor can belong to later work. */
-        if (probe_va >= dcb_va && probe_va < dcb_end) {
+        if (matched) {
             if ((p->cfg.pbz_base || p->cfg.pbz_pro || p->cfg.gta_vi_base) &&
                 (__atomic_load_n(&p->pbz_probe_generation, __ATOMIC_ACQUIRE) !=
                      __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) ||
@@ -7919,6 +8107,9 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
             __atomic_store_n(&p->rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_state, 2u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+            if (gta_probe) {
+                pacer_gta_probe_clear(p);
+            }
             pacer_trace_submit_dcb(p,
                                    __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
                                    dcb_va, dcb_words, probe_va, 0u, 0u, 1u, 2u, 1u);

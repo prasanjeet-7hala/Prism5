@@ -5308,11 +5308,14 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
             static uint32_t delayed_buf[120];
             OptiAgcCbHead delayed = {delayed_buf, delayed_buf + 120, delayed_buf, delayed_buf + 120};
             const uint64_t original_probe = (uint64_t)(uintptr_t)dcb_buf;
+            const uint64_t delayed_probe = (uint64_t)(uintptr_t)delayed_buf;
             /* GTA may not submit the first SetFlip DCB until a later present.
-             * A different live allocation must not replace that exact probe. */
+             * Keep both live candidates so the older one still matches. */
             assert(opti_flip_pacer_on_agc_set_flip(&pacer, &delayed, 9, 0, 1, 2, 0) != 0u);
             assert(pacer.rt_append_state == 1u && pacer.rt_append_active == 1u);
-            assert(pacer.rt_append_probe_va == original_probe && pacer.rt_append_probes == 2u);
+            assert(pacer.rt_append_probe_vas[0] == original_probe &&
+                   pacer.rt_append_probe_vas[1] == delayed_probe &&
+                   pacer.rt_append_probe_va == delayed_probe && pacer.rt_append_probes == 2u);
         }
     }
     sdesc.words      = dcb_buf;
