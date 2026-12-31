@@ -16,6 +16,7 @@
 
 #include "core/sha256.h"
 #include "gpu/fg_lsfg4.h"
+#include "../../third_party/ps5-fgng/gpu/ng_gpu.h"
 #include "../../third_party/ps5-fgng/common/ng_pack.h"
 
 static int fails;
@@ -160,6 +161,23 @@ static void test_sha256(void) {
         }
         CHECK(strcmp(hex, vec[i].hex) == 0);
     }
+}
+
+static void test_wait_engine_selection(void) {
+    uint32_t barrier_words[NG_BARRIER_WORDS] = {0u};
+    uint32_t wait_words[NG_WAIT_WORDS] = {0u};
+    struct ng_words barrier = {barrier_words, barrier_words + NG_BARRIER_WORDS, 0};
+    struct ng_words wait = {wait_words, wait_words + NG_WAIT_WORDS, 0};
+
+    ng_emit_barrier(&barrier, UINT64_C(0x123456789abcdef0), 7u);
+    CHECK(barrier.at == barrier.end && barrier.overflow == 0);
+    CHECK(barrier_words[8] == 0xc0079300u);
+    CHECK(barrier_words[9] == 0x06000015u); /* ME: LSFG graph dependency barrier */
+
+    ng_emit_wait(&wait, UINT64_C(0x123456789abcdef0), 7u);
+    CHECK(wait.at == wait.end && wait.overflow == 0);
+    CHECK(wait_words[0] == 0xc0079300u);
+    CHECK(wait_words[1] == 0x06000115u); /* PFP: generic wait keeps its existing engine */
 }
 
 static void test_load_and_run(void) {
@@ -552,6 +570,7 @@ static void test_fixed_bounds_request_for_address32_hi_2(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_sha256();
+    test_wait_engine_selection();
     test_load_and_run();
     test_fixed_map_hi32_window();
     test_fixed_bounds_request_for_address32_hi_2();

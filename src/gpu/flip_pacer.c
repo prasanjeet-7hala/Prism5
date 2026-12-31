@@ -4849,7 +4849,8 @@ int opti_flip_pacer_begin_lsfg_update(OptiFlipPacer *p) {
     return 1;
 }
 
-static void pacer_encode_fence_barrier(uint32_t dst[17], uint64_t fence_addr, uint32_t fence_val) {
+static void pacer_encode_fence_barrier(uint32_t dst[17], uint64_t fence_addr, uint32_t fence_val,
+                                       uint8_t use_me_wait) {
     dst[0]  = OPTI_PS5VK_RELEASE_MEM_HDR;
     dst[1]  = OPTI_PS5VK_BARRIER_EOP_FULL_WORD;
     dst[2]  = OPTI_PS5VK_BARRIER_DATA_SEL;
@@ -4859,7 +4860,7 @@ static void pacer_encode_fence_barrier(uint32_t dst[17], uint64_t fence_addr, ui
     dst[6]  = 0u;
     dst[7]  = 0u;
     dst[8]  = OPTI_PS5VK_WAIT_REG_MEM64_HDR;
-    dst[9]  = OPTI_PS5VK_WAIT_GEQUAL_PFP;
+    dst[9]  = use_me_wait ? OPTI_PS5VK_WAIT_GEQUAL_ME : OPTI_PS5VK_WAIT_GEQUAL_PFP;
     dst[10] = (uint32_t)fence_addr;
     dst[11] = (uint32_t)(fence_addr >> 32);
     dst[12] = fence_val;
@@ -4922,7 +4923,7 @@ int opti_flip_pacer_set_swap_fg_slot_real_ex(OptiFlipPacer  *p,
      *    so 100% of graphics/tonemap/HUD draws & CB/L2 writes finish before opti_fg_motion
      *    reads game_swap_va[buf_idx] (sceAgcCbReleaseMem event=45 is asynchronous!). */
     if (bar_words == 17u) {
-        pacer_encode_fence_barrier(dst_words, fence_va, 1u);
+        pacer_encode_fence_barrier(dst_words, fence_va, 1u, is_lsfg);
     }
     /* 2. Opening 100 MHz GPU timestamp packet right after opening barrier */
     if (want_ts) {
@@ -5965,10 +5966,10 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                         dst[off + 12u] = fv;
                     }
                 }
-                /* Closing 17-word EOP + GL2/GL1/GLV/GLM RELEASE_MEM(gpu_label_va = lbl) +
-                 * PFP WAIT_REG_MEM64(>= lbl): wakes Present Worker and holds next-frame DCBs
-                 * until swapchain FG finishes reading game_swap[prev/cur] (critical on cnt=2!). */
-                pacer_encode_fence_barrier(dst + n, label_va, lbl);
+                /* Closing EOP + cache RELEASE_MEM + engine wait wakes the Present Worker and
+                 * holds next-frame DCBs until swapchain FG finishes reading game_swap[prev/cur].
+                 * LSFG uses ME waits to avoid the old-base-PS5 PFP vblank stall. */
+                pacer_encode_fence_barrier(dst + n, label_va, lbl, (uint8_t)is_lsfg);
 
                 if (p->ops.flush_cache) {
                     p->ops.flush_cache(dst, (size_t)(n + 17u) * sizeof(uint32_t));

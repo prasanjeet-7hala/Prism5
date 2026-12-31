@@ -5534,7 +5534,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(g_mock_vo.orig_calls == native_calls + 8u);
     }
 
-    /* Same-thread SubmitDcb appends the recorded FG block plus its closing 17w EOP+PFP barrier! */
+    /* Same-thread SubmitDcb appends the FG block plus a closing 17-word EOP barrier. */
     assert(((Submit6Fn)(uintptr_t)s16_got)((uint64_t)(uintptr_t)&sdesc, 0u, 0u, 0u, 0u, 0u) == 0);
     assert(g_rtapp_sub.calls == 2u);
     assert(g_rtapp_sub.vas[0] == (uint64_t)(uintptr_t)dcb_buf && g_rtapp_sub.wcs[0] == 120u);
@@ -5543,9 +5543,14 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     {
         const uint32_t *app_w = (const uint32_t *)pacer.vo_submit_va[0];
         const uint32_t  app_n = g_rtapp_sub.wcs[1];
+        assert(app_w[0] == OPTI_PS5VK_RELEASE_MEM_HDR);
+        assert(app_w[8] == OPTI_PS5VK_WAIT_REG_MEM64_HDR);
+        assert(app_w[9] == (gta_lsfg_case ? OPTI_PS5VK_WAIT_GEQUAL_ME
+                                         : OPTI_PS5VK_WAIT_GEQUAL_PFP));
         assert(app_w[app_n - 17u] == OPTI_PS5VK_RELEASE_MEM_HDR);
         assert(app_w[app_n - 9u]  == OPTI_PS5VK_WAIT_REG_MEM64_HDR);
-        assert(app_w[app_n - 8u]  == OPTI_PS5VK_WAIT_GEQUAL_PFP);
+        assert(app_w[app_n - 8u] == (gta_lsfg_case ? OPTI_PS5VK_WAIT_GEQUAL_ME
+                                                  : OPTI_PS5VK_WAIT_GEQUAL_PFP));
         assert(app_w[app_n - 5u]  == app_w[app_n - 12u]); /* WAIT ref_lo == RELEASE_MEM lbl */
     }
     assert(pacer.rt_append_match_va == 0u && pacer.rt_append_active == 0u &&

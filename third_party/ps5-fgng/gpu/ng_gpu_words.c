@@ -299,17 +299,18 @@ int ng_emit_dispatch_ex(struct ng_words *w, const struct ngs_header *s, uint64_t
     return (uint32_t)(at - first) == count ? 0 : -1;
 }
 
-/* WAIT_REG_MEM64: memory, "greater or equal", on the prefetch parser (what ps5-mvfg ships with; its notes say a
- * base PS5 on old firmware held such a wait until the next vblank, and that the micro engine, 0x06000015, did
- * not: to be measured on a base PS5), 64-bit address, reference, mask, poll interval */
+/* WAIT_REG_MEM64: memory, "greater or equal", on the prefetch parser or micro engine, 64-bit address,
+ * reference, mask, poll interval. LSFG graph barriers use ME: ps5-mvfg's notes report that PFP waits could
+ * remain held until the next vblank on a base PS5 with older firmware, while ME waits did not. */
 #define WAIT_HEADER   0xc0079300u
-#define WAIT_GEQUAL   0x06000115u
+#define WAIT_GEQUAL_PFP 0x06000115u
+#define WAIT_GEQUAL_ME  0x06000015u
 #define WAIT_POLL     0x40u
 
-static void wait_words(uint32_t *p, uint64_t address, uint32_t value)
+static void wait_words(uint32_t *p, uint64_t address, uint32_t value, uint32_t wait_ctrl)
 {
     p[0] = WAIT_HEADER;
-    p[1] = WAIT_GEQUAL;
+    p[1] = wait_ctrl;
     p[2] = (uint32_t)address;
     p[3] = (uint32_t)(address >> 32);
     p[4] = value;
@@ -323,7 +324,7 @@ void ng_emit_wait(struct ng_words *w, uint64_t address, uint32_t value)
 {
     uint32_t *p = take(w, NG_WAIT_WORDS);
     if (p)
-        wait_words(p, address, value);
+        wait_words(p, address, value, WAIT_GEQUAL_PFP);
 }
 
 /* RELEASE_MEM: end-of-pipe event 45 with the cache action "invalidate GL1 and GLV", writing a 32-bit value to
@@ -345,7 +346,7 @@ void ng_emit_barrier(struct ng_words *w, uint64_t fence, uint32_t value)
     p[5] = value;
     p[6] = 0;
     p[7] = 0;
-    wait_words(p + 8, fence, value);
+    wait_words(p + 8, fence, value, WAIT_GEQUAL_ME);
 }
 
 /* RELEASE_MEM as the barrier's, with data select 3: the GPU's 64-bit clock counter in place of a value */
