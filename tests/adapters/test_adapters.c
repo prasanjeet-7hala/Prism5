@@ -1151,8 +1151,9 @@ static OPTI_TEST_NOINLINE void test_dcb_probe_pm4_and_classifier(void) {
  * ========================================================================= */
 static OPTI_TEST_NOINLINE void test_adapter_manager_routing(void) {
     uint8_t            pro_eboot[4096];
-    uint8_t            base_eboot[4096];
+    uint8_t           *base_eboot;
     uint8_t            unknown_eboot[1024];
+    size_t             base_eboot_map_size;
     const uint64_t     size_rva  = 0x600u;
     const uint64_t     write_rva = 0x608u;
     uint64_t           orig_sz   = (uint64_t)(uintptr_t)&fake_pssr_size_fn;
@@ -1199,12 +1200,24 @@ static OPTI_TEST_NOINLINE void test_adapter_manager_routing(void) {
     assert(fabsf(sp - 67.0f) < 0.01f);
 
     /* Case B: Jedi: Survivor on Base PS5 (NO PSSR, has FSR2 + UE4) -> cascades to FSR2 + UE DRS! */
-    memset(base_eboot, 0x90, sizeof(base_eboot));
+    {
+        const long page_size = sysconf(_SC_PAGESIZE);
+        const size_t page = page_size > 0 ? (size_t)page_size : 4096u;
+        base_eboot_map_size = ((4096u + page - 1u) / page) * page;
+    }
+    base_eboot = (uint8_t *)mmap(NULL, base_eboot_map_size, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(base_eboot != MAP_FAILED);
+    memset(base_eboot, 0x90, 4096u);
     memcpy(base_eboot + 0x200u, fsr2_prologue, sizeof(fsr2_prologue));
     (void)write_utf16le(base_eboot + 0x400u, "r.ScreenPercentage");
+#if defined(__linux__) && defined(__x86_64__) && !defined(__PROSPERO__)
+    /* FSR2's real trampoline correctly requires an executable target. */
+    assert(mprotect(base_eboot, base_eboot_map_size, PROT_READ | PROT_EXEC) == 0);
+#endif
     opti_ue_bind_live_cvars(&sp, &dmin, &dmax, NULL);
     ctx.eboot_base    = (uint64_t)(uintptr_t)base_eboot;
-    ctx.eboot_size    = sizeof(base_eboot);
+    ctx.eboot_size    = 4096u;
     ctx.console_model = (uint32_t)OPTI_CONSOLE_BASE;
 
     assert(opti_adapter_install_active(&ctx) == 0);
@@ -1230,6 +1243,7 @@ static OPTI_TEST_NOINLINE void test_adapter_manager_routing(void) {
     assert(probe_res.status == (uint32_t)OPTI_PROBE_DONE);
     assert(strcmp(probe_res.suggested_adapter, "dcb_probe") == 0);
     opti_adapter_uninstall_active(&ctx);
+    assert(munmap(base_eboot, base_eboot_map_size) == 0);
 
     printf("[PASS] test_adapter_manager_routing\n");
 }
