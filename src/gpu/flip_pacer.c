@@ -3468,11 +3468,11 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
     return 1;
 }
 
-/* A generated-frame EOP is allowed one display interval to complete. Waiting
- * for the full 120 ms fault timeout here also delays the real flip queued by
- * this same worker. Keep the normal fault policy for game/source labels, but
- * make a late generated DCB a dropped generated frame instead of a real-frame
- * stall. The pending label still protects its GPU-owned buffers until EOP. */
+/* A generated-frame EOP gets one output-frame interval to complete. This is
+ * shorter than the 120 ms GPU-fault timeout, but it is not necessarily one
+ * physical display vblank. At 120 Hz with a 30 FPS source and x2 generation,
+ * the output cadence is 60 FPS, so one generated output slot spans two
+ * vblanks. The pending label still protects GPU-owned buffers after a miss. */
 static int pacer_wait_gpu_label_budget_at(OptiFlipPacer *p,
                                           uint64_t       label_va,
                                           uint32_t       target_lbl,
@@ -3496,7 +3496,7 @@ static int pacer_wait_gpu_label_budget_at(OptiFlipPacer *p,
             return 0;
         }
         now_ns = pacer_now_ns(p);
-        if (now_ns <= start_ns || now_ns - start_ns >= budget_ns) {
+        if (now_ns < start_ns || now_ns - start_ns >= budget_ns) {
             return 1;
         }
         pacer_sleep_us(p, 100u);
@@ -3687,10 +3687,23 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     aux_lbl = __atomic_add_fetch(&p->vo_fg_label_counter, 1u, __ATOMIC_ACQ_REL);
                     pacer_vo_submit_swap_fg_worker(p, &slot, aux_va, aux_lbl, 1);
                     if (slot.gen_buf_idx >= 0 || slot.real_buf_idx >= 0) {
-                        const uint64_t aux_budget =
-                            (vblank > 0u && vblank <= OPTI_PACER_VBLANK_60_NS)
-                                ? vblank
-                                : OPTI_PACER_VBLANK_120_NS;
+                        const uint32_t hook_mfps =
+                            __atomic_load_n(&p->stat_hook_real_mfps, __ATOMIC_ACQUIRE);
+                        const uint64_t source_period_ns =
+                            (hook_mfps >= 1000u && hook_mfps <= 240000u)
+                                ? (UINT64_C(1000000000000) / (uint64_t)hook_mfps)
+                                : base_per;
+                        const uint64_t output_count = (uint64_t)slot.gen_count + 1u;
+                        uint64_t aux_budget = source_period_ns / output_count;
+                        /* Do not allow a slot smaller than the physical scanout
+                         * interval or a wait longer than the normal EOP fault
+                         * ceiling. */
+                        if (aux_budget < vblank) {
+                            aux_budget = vblank;
+                        }
+                        if (aux_budget > OPTI_PACER_LABEL_TIMEOUT) {
+                            aux_budget = OPTI_PACER_LABEL_TIMEOUT;
+                        }
                         aux_timed_out = pacer_wait_gpu_label_budget_at(
                             p, aux_va, aux_lbl, aux_budget, &aux_waited);
                         waited_for_gpu |= aux_waited;

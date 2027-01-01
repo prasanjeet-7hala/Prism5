@@ -2690,10 +2690,15 @@ static volatile uint32_t *g_mock_vo_sub_label_ptr    = NULL;
 static uint32_t           g_mock_vo_sub_calls        = 0u;
 static uint32_t           g_mock_vo_sub_last_words   = 0u;
 static uint32_t           g_mock_vo_sub_last_lbl     = 0u;
+static volatile uint32_t *g_mock_vo_sub_label_pending_ptr = NULL;
+static uint32_t           g_mock_vo_sub_label_pending_val = 0u;
+static uint64_t           g_mock_vo_sub_label_ready_ns = 0u;
+static uint64_t           g_mock_vo_sub_label_delay_ns = 0u;
 static uint32_t           g_mock_vo_suspend_calls    = 0u;
 static OptiFlipPacer     *g_mock_vo_suspend_pacer    = NULL;
 static int                g_mock_vo_suspend_set_stop = 0;
 static uint32_t           g_mock_agc_required_source_label = 0u;
+static uint64_t           mock_vrr_now_ns(void *ctx);
 static int                mock_vrr_source_label_completed(uint32_t target);
 static void               mock_vrr_expect_aux_label(uint32_t target);
 
@@ -2711,7 +2716,13 @@ static int32_t mock_agc_submit_dcb_ok(const OptiAgcSubmitDesc *desc) {
     }
     g_mock_vo_sub_last_lbl = desc->words[desc->word_count - 3u];
     if (g_mock_vo_sub_label_ptr) {
-        __atomic_store_n(g_mock_vo_sub_label_ptr, g_mock_vo_sub_last_lbl, __ATOMIC_RELEASE);
+        if (g_mock_vo_sub_label_delay_ns != 0u) {
+            g_mock_vo_sub_label_pending_ptr = g_mock_vo_sub_label_ptr;
+            g_mock_vo_sub_label_pending_val = g_mock_vo_sub_last_lbl;
+            g_mock_vo_sub_label_ready_ns = mock_vrr_now_ns(NULL) + g_mock_vo_sub_label_delay_ns;
+        } else {
+            __atomic_store_n(g_mock_vo_sub_label_ptr, g_mock_vo_sub_last_lbl, __ATOMIC_RELEASE);
+        }
     }
     mock_vrr_expect_aux_label(g_mock_vo_sub_last_lbl);
     return 0;
@@ -3190,6 +3201,14 @@ static void mock_vrr_sleep_us(void *ctx, uint32_t us) {
         g_vrr_env.late_wake = 2u;
     }
     g_vrr_env.now_ns += (uint64_t)us * UINT64_C(1000);
+    if (g_mock_vo_sub_label_pending_ptr &&
+        g_vrr_env.now_ns >= g_mock_vo_sub_label_ready_ns) {
+        __atomic_store_n(g_mock_vo_sub_label_pending_ptr,
+                         g_mock_vo_sub_label_pending_val, __ATOMIC_RELEASE);
+        g_mock_vo_sub_label_pending_ptr = NULL;
+        g_mock_vo_sub_label_pending_val = 0u;
+        g_mock_vo_sub_label_ready_ns = 0u;
+    }
     if (g_mock_deferred_main_label_ptr && g_mock_deferred_main_label_sleeps > 0u) {
         --g_mock_deferred_main_label_sleeps;
         if (g_mock_deferred_main_label_sleeps == 0u) {
@@ -5712,6 +5731,10 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     g_mock_vo_sub_calls = 0u;
     g_mock_vo_sub_last_words = 0u;
     g_mock_vo_sub_last_lbl = 0u;
+    g_mock_vo_sub_label_pending_ptr = NULL;
+    g_mock_vo_sub_label_pending_val = 0u;
+    g_mock_vo_sub_label_ready_ns = 0u;
+    g_mock_vo_sub_label_delay_ns = 0u;
     g_mock_agc_required_source_label = 0u;
     g_mock_vo_require_aux_label_ptr = NULL;
     g_mock_vo_require_aux_label = 0u;
@@ -5809,10 +5832,15 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     g_mock_deferred_main_label_target = pacer.ring[2u % OPTI_FLIP_RING_SIZE].label_val;
     g_mock_deferred_main_label_sleeps = 1u;
     g_mock_agc_required_source_label = g_mock_deferred_main_label_target;
+    /* 30 -> 60 FPS on a 120 Hz display gives this graph two vblank ticks. */
+    __atomic_store_n(&pacer.stat_hook_real_mfps, 30000u, __ATOMIC_RELEASE);
+    g_mock_vo_sub_label_delay_ns = UINT64_C(12000000);
     g_mock_vo_sub_label_ptr = &pacer.host_vo_fg_label_mem;
     g_mock_vo_require_aux_label_ptr = &pacer.host_vo_fg_label_mem;
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    g_mock_vo_sub_label_delay_ns = 0u;
     assert(g_mock_vo_sub_calls == 1u && g_mock_vo_sub_last_words > 40u);
+    assert(g_mock_vo_sub_label_pending_ptr == NULL);
     assert(g_mock_vo_sub_last_lbl != 0u &&
            pacer.last_vo_fg_gpu_label == g_mock_vo_sub_last_lbl);
     assert(pacer.vo_submit_pending == 0);
@@ -5821,9 +5849,9 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     assert(pacer.stat_fg_presented == 1u && pacer.stat_real_presented == 2u);
     assert(pacer.gpu_done_seq == pacer.worker_done);
 
-    /* A slow standalone FG EOP must not hold the real present behind the
-     * 120 ms source-label fault timeout. The late generated buffer remains
-     * protected by gpu_pending_label until its EOP arrives. */
+    /* A stalled standalone FG EOP must not hold the real present past its
+     * output-slot budget. The late generated buffer stays protected by the
+     * pending label until its EOP arrives. */
     assert(opti_flip_pacer_begin_lsfg_update(&pacer) == 1);
     for (i = 0u; i < 2u; ++i) {
         uint32_t rot;
@@ -5847,6 +5875,7 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     g_mock_deferred_main_label_target = pacer.ring[3u % OPTI_FLIP_RING_SIZE].label_val;
     g_mock_deferred_main_label_sleeps = 1u;
     g_mock_agc_required_source_label = g_mock_deferred_main_label_target;
+    __atomic_store_n(&pacer.stat_hook_real_mfps, 30000u, __ATOMIC_RELEASE);
     wait_start_ns = g_vrr_env.now_ns;
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
     assert(g_vrr_env.now_ns - wait_start_ns < UINT64_C(20000000));
@@ -5867,6 +5896,10 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     g_mock_deferred_main_label_sleeps = 0u;
     g_mock_agc_required_source_label = 0u;
     g_mock_vo_sub_label_ptr = NULL;
+    g_mock_vo_sub_label_delay_ns = 0u;
+    g_mock_vo_sub_label_pending_ptr = NULL;
+    g_mock_vo_sub_label_pending_val = 0u;
+    g_mock_vo_sub_label_ready_ns = 0u;
     g_mock_vo_require_aux_label_ptr = NULL;
     g_mock_vo_require_aux_label = 0u;
     opti_flip_pacer_shutdown(&pacer);
