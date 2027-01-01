@@ -5698,6 +5698,7 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     OptiAgcCbHead cb;
     uint8_t attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
     uint64_t sdr_fmt = UINT64_C(0x8000000022000000);
+    uint64_t wait_start_ns;
     uint32_t i;
 
     memset(&g_mock_vo, 0, sizeof(g_mock_vo));
@@ -5819,6 +5820,47 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     assert(g_vrr_env.sub_bufs[1] == 10 && g_vrr_env.sub_bufs[2] == 11);
     assert(pacer.stat_fg_presented == 1u && pacer.stat_real_presented == 2u);
     assert(pacer.gpu_done_seq == pacer.worker_done);
+
+    /* A slow standalone FG EOP must not hold the real present behind the
+     * 120 ms source-label fault timeout. The late generated buffer remains
+     * protected by gpu_pending_label until its EOP arrives. */
+    assert(opti_flip_pacer_begin_lsfg_update(&pacer) == 1);
+    for (i = 0u; i < 2u; ++i) {
+        uint32_t rot;
+        for (rot = 0u; rot < 3u; ++rot) {
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(
+                       &pacer, i, rot, (int32_t)(i ^ 1u),
+                       (int32_t)(10u + rot * 2u), -1,
+                       (int32_t)(11u + rot * 2u), fg_words,
+                       (uint32_t)(sizeof(fg_words) / sizeof(fg_words[0])), 1u, 1u));
+        }
+    }
+    opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen,
+                                          (uint32_t)OPTI_FG_LSFG,
+                                          (uint32_t)OPTI_FG_MULT_X2,
+                                          0xA552u, NULL, NULL, 1u);
+    __atomic_store_n(&pacer.refresh_measured, 1u, __ATOMIC_RELEASE);
+    g_mock_vo_sub_label_ptr = NULL; /* Hold the owned DCB EOP beyond this worker turn. */
+    g_mock_vo_require_aux_label_ptr = NULL;
+    cb.up = cb.bottom;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0u) != 0u);
+    g_mock_deferred_main_label_target = pacer.ring[3u % OPTI_FLIP_RING_SIZE].label_val;
+    g_mock_deferred_main_label_sleeps = 1u;
+    g_mock_agc_required_source_label = g_mock_deferred_main_label_target;
+    wait_start_ns = g_vrr_env.now_ns;
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(g_vrr_env.now_ns - wait_start_ns < UINT64_C(20000000));
+    assert(g_mock_vo_sub_calls == 2u);
+    assert(g_vrr_env.sub_count == 4u && g_vrr_env.sub_bufs[3] == 0);
+    assert(pacer.stat_fg_presented == 1u && pacer.stat_real_presented == 3u);
+    assert(pacer.vo_submit_pending == 0);
+    assert(pacer.stat_label_timeouts == 0u && !pacer.gpu_fault_paused);
+    assert(pacer.gpu_pending_label == g_mock_vo_sub_last_lbl);
+
+    /* Let the delayed EOP retire before shutdown so the fixture drains cleanly. */
+    __atomic_store_n(&pacer.host_vo_fg_label_mem, g_mock_vo_sub_last_lbl, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(pacer.gpu_pending_label == 0u);
 
     g_rtapp_defer_game_label = 0;
     g_mock_deferred_main_label_ptr = NULL;

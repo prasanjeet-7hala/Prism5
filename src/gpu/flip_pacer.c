@@ -3468,6 +3468,42 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
     return 1;
 }
 
+/* A generated-frame EOP is allowed one display interval to complete. Waiting
+ * for the full 120 ms fault timeout here also delays the real flip queued by
+ * this same worker. Keep the normal fault policy for game/source labels, but
+ * make a late generated DCB a dropped generated frame instead of a real-frame
+ * stall. The pending label still protects its GPU-owned buffers until EOP. */
+static int pacer_wait_gpu_label_budget_at(OptiFlipPacer *p,
+                                          uint64_t       label_va,
+                                          uint32_t       target_lbl,
+                                          uint64_t       budget_ns,
+                                          int           *waited_out) {
+    uint64_t start_ns;
+    if (!p || label_va == 0u ||
+        __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if ((int32_t)(pacer_read_gpu_label_at(p, label_va) - target_lbl) >= 0) {
+        return 0;
+    }
+    if (waited_out) {
+        *waited_out = 1;
+    }
+    start_ns = pacer_now_ns(p);
+    while (!__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE)) {
+        uint64_t now_ns;
+        if ((int32_t)(pacer_read_gpu_label_at(p, label_va) - target_lbl) >= 0) {
+            return 0;
+        }
+        now_ns = pacer_now_ns(p);
+        if (now_ns <= start_ns || now_ns - start_ns >= budget_ns) {
+            return 1;
+        }
+        pacer_sleep_us(p, 100u);
+    }
+    return 1;
+}
+
 static void pacer_maybe_measure_refresh(OptiFlipPacer *p, int32_t handle) {
     /* Non-blocking delayed HDMI re-measure trigger (+1.5 s / +3.5 s after ConfigureOutput(15)) */
     const uint64_t re_at = __atomic_load_n(&p->refresh_remeasure_at_ns, __ATOMIC_ACQUIRE);
@@ -3651,8 +3687,12 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     aux_lbl = __atomic_add_fetch(&p->vo_fg_label_counter, 1u, __ATOMIC_ACQ_REL);
                     pacer_vo_submit_swap_fg_worker(p, &slot, aux_va, aux_lbl, 1);
                     if (slot.gen_buf_idx >= 0 || slot.real_buf_idx >= 0) {
-                        aux_timed_out = pacer_wait_gpu_label_at(p, aux_va, aux_lbl,
-                                                               &aux_waited);
+                        const uint64_t aux_budget =
+                            (vblank > 0u && vblank <= OPTI_PACER_VBLANK_60_NS)
+                                ? vblank
+                                : OPTI_PACER_VBLANK_120_NS;
+                        aux_timed_out = pacer_wait_gpu_label_budget_at(
+                            p, aux_va, aux_lbl, aux_budget, &aux_waited);
                         waited_for_gpu |= aux_waited;
                         if (aux_timed_out) {
                             pacer_note_gpu_pending(p, aux_lbl, slot.seq, aux_va);
