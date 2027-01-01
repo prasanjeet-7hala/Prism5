@@ -5251,7 +5251,8 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(g_mock_vo.orig_calls == 3u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
     } else if (!gta_delayed_probe && !gta_missing_append_buffers &&
-               !gta_unverified_inline_append && !gta_invalid_head_append) {
+               !gta_unverified_inline_append && !gta_invalid_head_append &&
+               !gta_delayed_submit_ack) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
@@ -5265,7 +5266,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(g_mock_vo.orig_calls == 6u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
     }
-    if (late_cursor && late_cursor != 4) {
+    if (late_cursor && late_cursor != 4 && !gta_delayed_submit_ack) {
         /* PBZ rc=4/probes=0: native callback may create a valid cursor. Reject
          * an end pointer, accept only an aligned packet inside the written range. */
         pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
@@ -5592,7 +5593,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(pacer.worker_done == pacer.pub_seq);
         g_vrr_env.deferred_append_ack_pacer = NULL;
     }
-    if (gta_delayed_probe || gta_invalid_head_append) {
+    if (gta_delayed_probe || gta_invalid_head_append || gta_delayed_submit_ack) {
         /* The remaining assertions cover the Wukong idle and append-failure paths. */
         goto cleanup_rt_append;
     }

@@ -8251,10 +8251,11 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
                                                       __ATOMIC_RELAXED);
                     return 1;
                 }
-                break;
+                /* The address is ours, but its label was recycled or made stale. */
+                return -1;
             }
         }
-        return 0;
+        /* A non-staging DCB may still be the active game's probe candidate. */
     }
     if (!__atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE)) {
         return -1;
