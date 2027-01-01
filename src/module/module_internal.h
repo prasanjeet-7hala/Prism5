@@ -46,6 +46,12 @@ static inline int opti_wait_for_game_buffers(int wait_swap, uint32_t requested,
     return wait_swap && requested != OPTI_FG_OFF && active == OPTI_FG_OFF && !captured;
 }
 
+/* Keep the module worker responsive while either renderer-side workload is active.
+ * FG-only setups must not inherit the idle 10 ms poll used with both features off. */
+static inline unsigned int opti_module_worker_poll_ms(int active_upscaler, int active_fg) {
+    return (active_upscaler || active_fg) ? 2u : 10u;
+}
+
 /* Filter only the module-local copy. Keep the saved post-FX choices
  * for other upscalers and games. */
 static inline void opti_apply_local_compat(uint32_t flags, OptiConfig *cfg) {

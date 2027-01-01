@@ -1245,7 +1245,14 @@ static void *module_worker_main(void *arg) {
             const int active_upscaler =
                 (!m->rest_paused && m->adapter_installed && module_vk_available(m) &&
                  m->gpu.upscaler_type != (uint32_t)OPTI_UPSCALER_OFF) ? 1 : 0;
-            module_sleep_ms(active_upscaler ? 2u : 10u);
+            const int active_frame_generation =
+                (!m->rest_paused && module_vk_available(m) &&
+                 m->gpu.fg_mode != (uint32_t)OPTI_FG_OFF &&
+                 !m->gpu.fg_oom_disabled) ? 1 : 0;
+            /* FG-only configurations still need prompt swapchain-block builds.
+             * The old upscaler-only test left LSFG with a 10 ms worker sleep
+             * when the upscaler was OFF, delaying each generated-frame block. */
+            module_sleep_ms(opti_module_worker_poll_ms(active_upscaler, active_frame_generation));
         }
     }
     /* Ensure remote detach (OPTI_STATE_DETACHING / OPTI_MOD_STATUS_DETACHING) cleans up fully */

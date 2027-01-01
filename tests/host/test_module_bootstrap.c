@@ -63,6 +63,13 @@ static OPTI_TEST_NOINLINE void test_gta_vi_title_detection(void) {
     assert(opti_module_is_gta_vi_title(NULL, (uint32_t)OPTI_CONSOLE_BASE) == 0);
 }
 
+static OPTI_TEST_NOINLINE void test_worker_poll_covers_fg_only(void) {
+    assert(opti_module_worker_poll_ms(0, 0) == 10u);
+    assert(opti_module_worker_poll_ms(1, 0) == 2u);
+    assert(opti_module_worker_poll_ms(0, 1) == 2u);
+    assert(opti_module_worker_poll_ms(1, 1) == 2u);
+}
+
 static OPTI_TEST_NOINLINE void test_wave_id_patcher(void) {
     /* Synthetic GFX10.3 compute shader machine code containing two s_bfe_u32 0x50014 sites */
     uint32_t code[16] = {
@@ -6671,6 +6678,7 @@ static void test_stalled_passthrough_clock(void) {
 
 int main(void) {
     test_gta_vi_title_detection();
+    test_worker_poll_covers_fg_only();
     assert(strstr(opti_low_dmem_reason(OPTI_BOOT_FLAG_DIET_BLOCKED_NODIET, OPTI_MEM_DIET_ON), ".nodiet"));
     {
         assert(opti_dmem_recovered(1, 128u << 20, 80u << 20));
