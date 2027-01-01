@@ -2693,6 +2693,9 @@ static uint32_t           g_mock_vo_sub_last_lbl     = 0u;
 static uint32_t           g_mock_vo_suspend_calls    = 0u;
 static OptiFlipPacer     *g_mock_vo_suspend_pacer    = NULL;
 static int                g_mock_vo_suspend_set_stop = 0;
+static uint32_t           g_mock_agc_required_source_label = 0u;
+static int                mock_vrr_source_label_completed(uint32_t target);
+static void               mock_vrr_expect_aux_label(uint32_t target);
 
 static int32_t mock_agc_submit_dcb_ok(const OptiAgcSubmitDesc *desc) {
     if (!desc || !desc->words || desc->word_count < 8u) {
@@ -2703,10 +2706,14 @@ static int32_t mock_agc_submit_dcb_ok(const OptiAgcSubmitDesc *desc) {
     /* Closing 8-word EOP RELEASE_MEM packet MUST flush GL2_WB|GL2_INV and write label_val at -3 */
     assert(desc->words[desc->word_count - 8u] == OPTI_PS5VK_RELEASE_MEM_HDR);
     assert(desc->words[desc->word_count - 7u] == OPTI_PS5VK_BARRIER_EOP_FULL_WORD);
+    if (g_mock_agc_required_source_label != 0u) {
+        assert(mock_vrr_source_label_completed(g_mock_agc_required_source_label));
+    }
     g_mock_vo_sub_last_lbl = desc->words[desc->word_count - 3u];
     if (g_mock_vo_sub_label_ptr) {
         __atomic_store_n(g_mock_vo_sub_label_ptr, g_mock_vo_sub_last_lbl, __ATOMIC_RELEASE);
     }
+    mock_vrr_expect_aux_label(g_mock_vo_sub_last_lbl);
     return 0;
 }
 
@@ -3153,10 +3160,26 @@ typedef struct VrrTestEnv {
 } VrrTestEnv;
 
 static VrrTestEnv g_vrr_env;
+static volatile uint32_t *g_mock_deferred_main_label_ptr;
+static uint32_t g_mock_deferred_main_label_target;
+static uint32_t g_mock_deferred_main_label_sleeps;
+static volatile uint32_t *g_mock_vo_require_aux_label_ptr;
+static uint32_t g_mock_vo_require_aux_label;
+static int g_rtapp_defer_game_label;
 
 static uint64_t mock_vrr_now_ns(void *ctx) {
     (void)ctx;
     return g_vrr_env.now_ns;
+}
+
+static int mock_vrr_source_label_completed(uint32_t target) {
+    return (int32_t)(__atomic_load_n(&g_vrr_env.gpu_label, __ATOMIC_ACQUIRE) - target) >= 0;
+}
+
+static void mock_vrr_expect_aux_label(uint32_t target) {
+    if (g_mock_vo_require_aux_label_ptr) {
+        g_mock_vo_require_aux_label = target;
+    }
 }
 
 static void mock_vrr_sleep_us(void *ctx, uint32_t us) {
@@ -3167,6 +3190,13 @@ static void mock_vrr_sleep_us(void *ctx, uint32_t us) {
         g_vrr_env.late_wake = 2u;
     }
     g_vrr_env.now_ns += (uint64_t)us * UINT64_C(1000);
+    if (g_mock_deferred_main_label_ptr && g_mock_deferred_main_label_sleeps > 0u) {
+        --g_mock_deferred_main_label_sleeps;
+        if (g_mock_deferred_main_label_sleeps == 0u) {
+            __atomic_store_n(g_mock_deferred_main_label_ptr,
+                             g_mock_deferred_main_label_target, __ATOMIC_RELEASE);
+        }
+    }
     if (g_vrr_env.deferred_append_ack_pacer) {
         const uint64_t elapsed = g_vrr_env.now_ns - g_vrr_env.deferred_append_ack_start_ns;
         if (!g_vrr_env.deferred_append_ack_sent &&
@@ -3209,6 +3239,10 @@ static int32_t mock_vrr_get_flip_status(int32_t handle, uint64_t st[16]) {
 
 static int32_t mock_vrr_submit_flip(int32_t handle, int32_t buf_idx, int32_t mode, int64_t arg) {
     (void)handle; (void)mode; (void)arg;
+    if (g_mock_vo_require_aux_label_ptr && g_mock_vo_require_aux_label != 0u) {
+        assert((int32_t)(__atomic_load_n(g_mock_vo_require_aux_label_ptr, __ATOMIC_ACQUIRE) -
+                         g_mock_vo_require_aux_label) >= 0);
+    }
     if (g_vrr_env.sub_count < 32u) {
         g_vrr_env.sub_bufs[g_vrr_env.sub_count] = buf_idx;
         g_vrr_env.sub_ts[g_vrr_env.sub_count]   = g_vrr_env.now_ns;
@@ -5023,7 +5057,7 @@ static uint32_t *mock_rtapp_release_mem(void *dcb, uint8_t ev, int16_t ctrl, uin
     }
     p       = cb->up;
     cb->up += 8u;
-    if (ev == 40u && va != NULL) {
+    if (ev == 40u && va != NULL && !g_rtapp_defer_game_label) {
         __atomic_store_n((volatile uint32_t *)va, (uint32_t)data, __ATOMIC_RELEASE);
     }
     return p;
@@ -5650,6 +5684,149 @@ cleanup_rt_append:
 
     opti_adapter_probe_set_fg_append(NULL, NULL, NULL);
     opti_adapter_uninstall_active(&actx);
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
+}
+
+static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
+    static OptiFlipPacer pacer;
+    static uint32_t dcb_words[128];
+    static uint32_t fg_words[32];
+    OptiFlipPacerConfig cfg;
+    OptiFlipPacerOps ops;
+    OptiVideoOutBuffer game_bufs[2];
+    OptiAgcCbHead cb;
+    uint8_t attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t sdr_fmt = UINT64_C(0x8000000022000000);
+    uint32_t i;
+
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_rtapp_sub, 0, sizeof(g_rtapp_sub));
+    g_vrr_env.now_ns = UINT64_C(12000000000);
+    g_vrr_env.cur_disp = -1;
+    g_vrr_env.vblank_step_ns = UINT64_C(8333333);
+    g_mock_vo_sub_label_ptr = NULL;
+    g_mock_vo_sub_calls = 0u;
+    g_mock_vo_sub_last_words = 0u;
+    g_mock_vo_sub_last_lbl = 0u;
+    g_mock_agc_required_source_label = 0u;
+    g_mock_vo_require_aux_label_ptr = NULL;
+    g_mock_vo_require_aux_label = 0u;
+    g_mock_deferred_main_label_ptr = NULL;
+    g_mock_deferred_main_label_target = 0u;
+    g_mock_deferred_main_label_sleeps = 0u;
+    g_rtapp_defer_game_label = 1;
+    pbz_lazy_chunk = NULL;
+    for (i = 0u; i < sizeof(dcb_words) / sizeof(dcb_words[0]); ++i) {
+        dcb_words[i] = OPTI_PM4_NOP1;
+    }
+    for (i = 0u; i < sizeof(fg_words) / sizeof(fg_words[0]); ++i) {
+        fg_words[i] = OPTI_PM4_NOP1;
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+    cfg.gpu_label_va = (uint64_t)(uintptr_t)&g_vrr_env.gpu_label;
+    cfg.flip_is_agc_dcb = 1u;
+    cfg.gta_vi_base = 1u;
+    cfg.mem_budget_bytes = UINT64_C(256) << 20;
+    memset(&ops, 0, sizeof(ops));
+    ops.agc_release_mem = mock_rtapp_release_mem;
+    ops.agc_cb_nop = mock_vo_agc_cb_nop;
+    ops.agc_submit_dcb = mock_agc_submit_dcb_ok;
+    ops.vo_submit_flip = mock_vrr_submit_flip;
+    ops.vo_get_flip_status = mock_vrr_get_flip_status;
+    ops.vo_wait_vblank = mock_vrr_wait_vblank;
+    ops.vo_set_flip_rate = mock_vrr_set_flip_rate;
+    ops.vo_register_buffers2 = mock_sc_reg_bufs2;
+    ops.vo_unregister_buffers = mock_sc_unreg_bufs;
+    ops.dmem_alloc = mock_sc_dmem_alloc;
+    ops.dmem_free = mock_sc_dmem_free;
+    ops.now_ns = mock_vrr_now_ns;
+    ops.sleep_us = mock_vrr_sleep_us;
+    assert(opti_flip_pacer_init(&pacer, &cfg, &ops) == 0);
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 1);
+    pacer.refresh_hz = 120u;
+    pacer.vblank_ns = UINT64_C(8333333);
+    pacer.refresh_measured = 1u;
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)0x740000000ULL;
+    game_bufs[1].data = (void *)(uintptr_t)0x742000000ULL;
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2,
+                                                attr80, 0, NULL) == 0);
+    assert(opti_flip_pacer_begin_lsfg_update(&pacer) == 1);
+    for (i = 0u; i < 2u; ++i) {
+        uint32_t rot;
+        for (rot = 0u; rot < 3u; ++rot) {
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(
+                       &pacer, i, rot, (int32_t)(i ^ 1u),
+                       (int32_t)(10u + rot * 2u), -1,
+                       (int32_t)(11u + rot * 2u), fg_words,
+                       (uint32_t)(sizeof(fg_words) / sizeof(fg_words[0])), 1u, 1u));
+        }
+    }
+    opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen,
+                                          (uint32_t)OPTI_FG_LSFG,
+                                          (uint32_t)OPTI_FG_MULT_X2,
+                                          0xA551u, NULL, NULL, 1u);
+    __atomic_store_n(&pacer.refresh_measured, 1u, __ATOMIC_RELEASE);
+
+    cb.bottom = dcb_words;
+    cb.top = dcb_words + (sizeof(dcb_words) / sizeof(dcb_words[0]));
+    cb.down = cb.top;
+    cb.up = NULL;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 0, 0u) != 0u);
+    assert(cb.up == NULL && pacer.pub_seq == 0u && g_mock_vo.release_mem_calls == 0u);
+    assert(pacer.rt_append_state == 0u && pacer.rt_append_probes == 0u);
+    __atomic_store_n(&pacer.prev_game_buf, -1, __ATOMIC_RELEASE);
+
+    cb.bottom = dcb_words;
+    cb.top = dcb_words + (sizeof(dcb_words) / sizeof(dcb_words[0]));
+    cb.down = cb.top;
+    cb.up = cb.bottom;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0u) != 0u);
+    assert((uint32_t)(cb.up - cb.bottom) == 16u);
+    assert(pacer.ring[1u % OPTI_FLIP_RING_SIZE].vo_submit_fg == 0u);
+    g_mock_deferred_main_label_ptr = &g_vrr_env.gpu_label;
+    g_mock_deferred_main_label_target = pacer.ring[1u % OPTI_FLIP_RING_SIZE].label_val;
+    g_mock_deferred_main_label_sleeps = 1u;
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(g_mock_vo_sub_calls == 0u);
+
+    cb.up = cb.bottom;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 1, 1, 2, 0u) != 0u);
+    assert((uint32_t)(cb.up - cb.bottom) == 16u);
+    assert(pacer.rt_append_state == 0u && pacer.rt_append_probes == 0u &&
+           pacer.rt_append_match_va == 0u);
+    assert(pacer.ring[2u % OPTI_FLIP_RING_SIZE].vo_submit_fg == 2u);
+    assert(pacer.ring[2u % OPTI_FLIP_RING_SIZE].gen_count == 1u);
+    assert(pacer.vo_submit_pending == 1);
+    g_mock_deferred_main_label_target = pacer.ring[2u % OPTI_FLIP_RING_SIZE].label_val;
+    g_mock_deferred_main_label_sleeps = 1u;
+    g_mock_agc_required_source_label = g_mock_deferred_main_label_target;
+    g_mock_vo_sub_label_ptr = &pacer.host_vo_fg_label_mem;
+    g_mock_vo_require_aux_label_ptr = &pacer.host_vo_fg_label_mem;
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(g_mock_vo_sub_calls == 1u && g_mock_vo_sub_last_words > 40u);
+    assert(g_mock_vo_sub_last_lbl != 0u &&
+           pacer.last_vo_fg_gpu_label == g_mock_vo_sub_last_lbl);
+    assert(pacer.vo_submit_pending == 0);
+    assert(g_vrr_env.sub_count == 3u);
+    assert(g_vrr_env.sub_bufs[1] == 10 && g_vrr_env.sub_bufs[2] == 11);
+    assert(pacer.stat_fg_presented == 1u && pacer.stat_real_presented == 2u);
+    assert(pacer.gpu_done_seq == pacer.worker_done);
+
+    g_rtapp_defer_game_label = 0;
+    g_mock_deferred_main_label_ptr = NULL;
+    g_mock_deferred_main_label_sleeps = 0u;
+    g_mock_agc_required_source_label = 0u;
+    g_mock_vo_sub_label_ptr = NULL;
+    g_mock_vo_require_aux_label_ptr = NULL;
+    g_mock_vo_require_aux_label = 0u;
     opti_flip_pacer_shutdown(&pacer);
     assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
 }
@@ -6819,11 +6996,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(0);
     /* Verify that an in-range native SetFlip packet refines the pre-call cursor. */
     test_small_dcb_render_thread_ib1_append(14);
-    test_small_dcb_render_thread_ib1_append(15);
-    /* GTA: after the append route is verified, stage against the native SetFlip
-     * packet when the callback has no valid DCB head. */
-    test_small_dcb_render_thread_ib1_append(19);
-    test_small_dcb_render_thread_ib1_append(20);
+    test_gta_lsfg_standalone_agc_submit();
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);
@@ -6837,9 +7010,6 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(11);
     test_small_dcb_render_thread_ib1_append(12);
     test_small_dcb_render_thread_ib1_append(13);
-    test_small_dcb_render_thread_ib1_append(16);
-    test_small_dcb_render_thread_ib1_append(17);
-    test_small_dcb_render_thread_ib1_append(18);
     test_fg_append_match_nonchain_nested_ib();
     test_pbz_base_lsfg_large_empty_present();
     test_adaptive_fg();

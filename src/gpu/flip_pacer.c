@@ -1041,16 +1041,21 @@ static void pacer_advance_gpu_done(OptiFlipPacer *p, uint64_t seq) {
     }
 }
 
-static void pacer_note_gpu_pending(OptiFlipPacer *p, uint32_t label, uint64_t seq) {
+static void pacer_note_gpu_pending(OptiFlipPacer *p, uint32_t label, uint64_t seq,
+                                  uint64_t label_va) {
     uint32_t pending;
+    uint64_t pending_va;
     if (!p || label == 0u) {
         return;
     }
     pending = __atomic_load_n(&p->gpu_pending_label, __ATOMIC_ACQUIRE);
-    while (pending == 0u || (int32_t)(label - pending) > 0) {
+    pending_va = __atomic_load_n(&p->gpu_pending_label_va, __ATOMIC_RELAXED);
+    while (pending == 0u ||
+           (pending_va == label_va && (int32_t)(label - pending) > 0)) {
         /* Only the presentation worker publishes pending EOPs. Store the
          * matching queue sequence before publishing its label. */
         __atomic_store_n(&p->gpu_pending_seq, seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->gpu_pending_label_va, label_va, __ATOMIC_RELAXED);
         __atomic_store_n(&p->gpu_pending_label, label, __ATOMIC_RELEASE);
         return;
     }
@@ -1065,16 +1070,24 @@ static void pacer_refresh_gpu_pending(OptiFlipPacer *p) {
     uint32_t timeouts;
     uint64_t worker_done;
     uint64_t pending_seq;
+    uint64_t pending_va;
     uint64_t done_ns;
-    if (!p || p->cfg.gpu_label_va == 0u) {
+    if (!p) {
         return;
     }
     pending = __atomic_load_n(&p->gpu_pending_label, __ATOMIC_ACQUIRE);
     if (pending == 0u) {
         return;
     }
+    pending_va = __atomic_load_n(&p->gpu_pending_label_va, __ATOMIC_RELAXED);
+    if (pending_va == 0u) {
+        pending_va = p->cfg.gpu_label_va;
+    }
+    if (pending_va == 0u) {
+        return;
+    }
     timeouts = __atomic_load_n(&p->consec_label_timeouts, __ATOMIC_ACQUIRE);
-    current = pacer_read_gpu_label(p);
+    current = pacer_read_gpu_label_at(p, pending_va);
     if ((int32_t)(current - pending) < 0) {
         return;
     }
@@ -1091,6 +1104,7 @@ static void pacer_refresh_gpu_pending(OptiFlipPacer *p) {
         return;
     }
     __atomic_store_n(&p->gpu_pending_seq, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->gpu_pending_label_va, 0u, __ATOMIC_RELAXED);
     (void)__atomic_compare_exchange_n(&p->consec_label_timeouts, &timeouts, 0u, 0,
                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     pacer_advance_gpu_done(p, pending_seq);
@@ -3099,6 +3113,30 @@ static uint32_t pacer_swap_fg_adds(const OptiFlipPacer *p, uint32_t cur, uint32_
     return (p->swap_fg_gen_buf1[cur][rot] >= 0 && p->swap_fg_mult >= 3u) ? 2u : 1u;
 }
 
+/* The GTA standalone path writes only its cache-flush and source-completion
+ * RELEASE_MEM packets into the game's DCB. Validate those 16 dwords before
+ * calling AGC helpers because GTA can arrive with an empty or recycled head. */
+static int pacer_gta_standalone_has_marker_room(void *dcb) {
+    const OptiAgcCbHead *cb = (const OptiAgcCbHead *)dcb;
+    uintptr_t bottom;
+    uintptr_t up;
+    uintptr_t down;
+    uintptr_t top;
+
+    if (!cb || !cb->bottom || !cb->up || !cb->down || !cb->top) {
+        return 0;
+    }
+    bottom = (uintptr_t)cb->bottom;
+    up = (uintptr_t)cb->up;
+    down = (uintptr_t)cb->down;
+    top = (uintptr_t)cb->top;
+    if (((bottom | up | down | top) & (sizeof(uint32_t) - 1u)) != 0u ||
+        bottom > up || up > down || down > top || top - bottom > (1u << 22)) {
+        return 0;
+    }
+    return down - up >= 16u * sizeof(uint32_t);
+}
+
 /* Claim the currently published LSFG block generation for one real flip.
  * Keeps swap_fg_ready set so slot storage stays protected and readable until
  * the exact claimed generation is retired. Hook-side claim is lock-free. */
@@ -3161,7 +3199,7 @@ static void pacer_vo_submit_swap_fg_worker(OptiFlipPacer *p,
     OptiAgcSubmitDesc desc;
     int32_t           rc          = -1;
     int               holding_rdr = 0;
-    const int         dec_pending = (p && slot && slot->vo_submit_fg == 1u) ? 1 : 0;
+    const int         dec_pending = (p && slot && slot->vo_submit_fg != 0u) ? 1 : 0;
     const uint64_t    lsfg_gen    = (p && slot) ? slot->lsfg_gen : 0u;
 
     if (!p || !slot || !slot->vo_submit_fg ||
@@ -3574,7 +3612,7 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                                                           slot.label_val, &waited_for_gpu);
                 if (label_timed_out &&
                     __atomic_load_n(&p->consec_label_timeouts, __ATOMIC_ACQUIRE) > timeouts_before) {
-                    pacer_note_gpu_pending(p, slot.label_val, slot.seq);
+                    pacer_note_gpu_pending(p, slot.label_val, slot.seq, p->cfg.gpu_label_va);
                 }
                 /* A rejected label is safe only when no earlier EOP remains pending. */
                 gpu_label_verified = !label_timed_out ||
@@ -3584,7 +3622,45 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 gpu_label_verified = (int32_t)(current - slot.label_val) >= 0;
                 label_timed_out = !gpu_label_verified;
                 if (!gpu_label_verified) {
-                    pacer_note_gpu_pending(p, slot.label_val, slot.seq);
+                    pacer_note_gpu_pending(p, slot.label_val, slot.seq, p->cfg.gpu_label_va);
+                }
+            }
+        }
+
+        /* GTA LSFG x2 uses a Prism-owned AGC DCB after the game's small DCB
+         * retires. This preserves the dependency on the finished game image
+         * while keeping the LSFG graph out of the game's command buffer. */
+        if (slot.vo_submit_fg == 2u) {
+            if (label_timed_out ||
+                __atomic_load_n(&p->gpu_pending_label, __ATOMIC_ACQUIRE) != 0u) {
+                /* Cancel the reserved generation and release its buffer claims
+                 * when the source is incomplete or an older standalone EOP
+                 * still owns the single pending-retirement record. */
+                pacer_vo_submit_swap_fg_worker(p, &slot, 0u, 0u, 1);
+            } else {
+                const uint64_t aux_va = pacer_vo_fg_label_va(p);
+                if (aux_va != 0u) {
+                    const uint32_t current = pacer_read_gpu_label_at(p, aux_va);
+                    uint32_t counter = __atomic_load_n(&p->vo_fg_label_counter, __ATOMIC_ACQUIRE);
+                    uint32_t aux_lbl;
+                    int aux_waited = 0;
+                    int aux_timed_out;
+                    if ((int32_t)(current - counter) > 0) {
+                        __atomic_store_n(&p->vo_fg_label_counter, current, __ATOMIC_RELEASE);
+                    }
+                    aux_lbl = __atomic_add_fetch(&p->vo_fg_label_counter, 1u, __ATOMIC_ACQ_REL);
+                    pacer_vo_submit_swap_fg_worker(p, &slot, aux_va, aux_lbl, 1);
+                    if (slot.gen_buf_idx >= 0 || slot.real_buf_idx >= 0) {
+                        aux_timed_out = pacer_wait_gpu_label_at(p, aux_va, aux_lbl,
+                                                               &aux_waited);
+                        waited_for_gpu |= aux_waited;
+                        if (aux_timed_out) {
+                            pacer_note_gpu_pending(p, aux_lbl, slot.seq, aux_va);
+                            label_timed_out = 1;
+                        }
+                    }
+                } else {
+                    pacer_vo_submit_swap_fg_worker(p, &slot, 0u, 0u, 1);
                 }
             }
         }
@@ -5459,6 +5535,9 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                                            int32_t       *gen_buf1_out,
                                            int32_t       *real_buf_out,
                                            uint32_t      *gen_count_out,
+                                           int            standalone_submit,
+                                           int8_t        *vo_cur_slot_out,
+                                           uint8_t       *vo_rot_out,
                                            int           *hold_reader_out,
                                            uint32_t      *fail_code_out,
                                            uint32_t      *fail_room_out) {
@@ -5482,7 +5561,8 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                    ? (is_lsfg ? 3u : 2u)
                    : 1u);
     OptiAgcCbHead *cb            = (OptiAgcCbHead *)dcb;
-    const int      can_inline    = (p->ops.agc_cb_nop != NULL && cb != NULL &&
+    const int      can_inline    = standalone_submit ||
+                                   (p->ops.agc_cb_nop != NULL && cb != NULL &&
                                     !__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE))
                                        ? 1
                                        : 0;
@@ -5501,6 +5581,12 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     *gen_buf1_out  = -1;
     *real_buf_out  = -1;
     *gen_count_out = 0u;
+    if (vo_cur_slot_out) {
+        *vo_cur_slot_out = -1;
+    }
+    if (vo_rot_out) {
+        *vo_rot_out = 0u;
+    }
     if (fail_code_out) {
         *fail_code_out = 0u;
     }
@@ -5518,7 +5604,8 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
      * On AGC titles, fail closed to safe real-only frame instead of submitting concurrently
      * from Present Worker via sceAgcDriverSubmitDcb! */
     if (cut || in_flight > max_in_flight || prev_idx < 0 || prev_idx == buf_idx ||
-        cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count || !can_inline) {
+        cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count || !can_inline ||
+        (!standalone_submit && __atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE))) {
         if (is_lsfg) {
             __atomic_fetch_add(&p->stat_lsfg_hook_preflight, 1u, __ATOMIC_RELAXED);
         }
@@ -5650,84 +5737,110 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
             selected = 1;
             const uint32_t rot = (uint32_t)chosen;
             const uint32_t n   = p->swap_fg_word_count[cur_slot][rot];
-            uint32_t       room_words = 0u;
-            uint32_t       fail_code  = 0u;
-            if (cb->bottom != NULL && cb->up != NULL && cb->down != NULL &&
-                cb->bottom <= cb->up && cb->up <= cb->down) {
-                const size_t room = (size_t)(cb->down - cb->up);
-                room_words = (room > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)room;
-                if (room >= (size_t)n + 64u) {
-                    uint32_t *dst = p->ops.agc_cb_nop(dcb, n);
-                    if (dst != NULL && cb->up >= dst) {
-                        const size_t delta = (size_t)(cb->up - dst);
-                        if (delta == (size_t)n || delta == (size_t)n + 1u) {
-                            uint32_t b;
-                            const uint32_t *src_words = pacer_swap_fg_words_ptr(p, cur_slot, rot);
-                            if (!src_words) {
-                                if (is_lsfg) {
-                                    __atomic_fetch_add(&p->stat_lsfg_hook_source_missing, 1u,
+            if (standalone_submit) {
+                const uint32_t adds = pacer_swap_fg_adds(p, cur_slot, rot);
+                *gen_buf0_out = (adds > 0u) ? p->swap_fg_gen_buf0[cur_slot][rot] : -1;
+                *gen_buf1_out = (adds >= 2u) ? p->swap_fg_gen_buf1[cur_slot][rot] : -1;
+                *real_buf_out = p->swap_fg_real_buf[cur_slot][rot];
+                *gen_count_out = adds;
+                if (vo_cur_slot_out) {
+                    *vo_cur_slot_out = (int8_t)cur_slot;
+                }
+                if (vo_rot_out) {
+                    *vo_rot_out = (uint8_t)rot;
+                }
+                if (is_lsfg && adds == 0u) {
+                    __atomic_fetch_add(&p->stat_lsfg_hook_adds_zero, 1u,
+                                       __ATOMIC_RELAXED);
+                }
+                pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out,
+                                       *real_buf_out);
+                __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % pacer_rot_count(p),
+                                 __ATOMIC_RELEASE);
+                injected = 1;
+            } else {
+                uint32_t       room_words = 0u;
+                uint32_t       fail_code  = 0u;
+                if (cb->bottom != NULL && cb->up != NULL && cb->down != NULL &&
+                    cb->bottom <= cb->up && cb->up <= cb->down) {
+                    const size_t room = (size_t)(cb->down - cb->up);
+                    room_words = (room > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)room;
+                    if (room >= (size_t)n + 64u) {
+                        uint32_t *dst = p->ops.agc_cb_nop(dcb, n);
+                        if (dst != NULL && cb->up >= dst) {
+                            const size_t delta = (size_t)(cb->up - dst);
+                            if (delta == (size_t)n || delta == (size_t)n + 1u) {
+                                uint32_t b;
+                                const uint32_t *src_words = pacer_swap_fg_words_ptr(p, cur_slot, rot);
+                                if (!src_words) {
+                                    if (is_lsfg) {
+                                        __atomic_fetch_add(&p->stat_lsfg_hook_source_missing, 1u,
+                                                           __ATOMIC_RELAXED);
+                                    }
+                                    fail_code = 3u;
+                                } else {
+                                memcpy(dst, src_words, (size_t)n * sizeof(uint32_t));
+                                if (delta == (size_t)n + 1u) {
+                                    dst[n] = OPTI_PM4_NOP1;
+                                }
+                                /* Stamp strictly monotonic fence values on every internal compute barrier! */
+                                for (b = 0u; b < p->swap_fg_barrier_count[cur_slot][rot]; ++b) {
+                                    const uint32_t off = p->swap_fg_barrier_offs[cur_slot][rot][b];
+                                    if (off + 17u <= n) {
+                                        const uint32_t fv =
+                                            __atomic_add_fetch(&p->swap_fg_fence_counter, 1u, __ATOMIC_ACQ_REL);
+                                        dst[off + 5u]  = fv;
+                                        dst[off + 12u] = fv;
+                                    }
+                                }
+                                if (p->ops.flush_cache) {
+                                    p->ops.flush_cache(dst, delta * sizeof(uint32_t));
+                                }
+                                {
+                                    const uint32_t adds = pacer_swap_fg_adds(p, cur_slot, rot);
+                                    *gen_buf0_out  = (adds > 0u) ? p->swap_fg_gen_buf0[cur_slot][rot] : -1;
+                                    *gen_buf1_out  = (adds >= 2u) ? p->swap_fg_gen_buf1[cur_slot][rot] : -1;
+                                    *real_buf_out  = p->swap_fg_real_buf[cur_slot][rot];
+                                    *gen_count_out = adds;
+                                    if (is_lsfg && adds == 0u) {
+                                        __atomic_fetch_add(&p->stat_lsfg_hook_adds_zero, 1u,
+                                                           __ATOMIC_RELAXED);
+                                    }
+                                }
+                                pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out, *real_buf_out);
+                                __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
+                                if (!standalone_submit) {
+                                    __atomic_fetch_add(&p->stat_flip_fg_injected, 1u,
                                                        __ATOMIC_RELAXED);
                                 }
-                                fail_code = 3u;
+                                injected = 1;
+                                }
                             } else {
-                            memcpy(dst, src_words, (size_t)n * sizeof(uint32_t));
-                            if (delta == (size_t)n + 1u) {
-                                dst[n] = OPTI_PM4_NOP1;
-                            }
-                            /* Stamp strictly monotonic fence values on every internal compute barrier! */
-                            for (b = 0u; b < p->swap_fg_barrier_count[cur_slot][rot]; ++b) {
-                                const uint32_t off = p->swap_fg_barrier_offs[cur_slot][rot][b];
-                                if (off + 17u <= n) {
-                                    const uint32_t fv =
-                                        __atomic_add_fetch(&p->swap_fg_fence_counter, 1u, __ATOMIC_ACQ_REL);
-                                    dst[off + 5u]  = fv;
-                                    dst[off + 12u] = fv;
-                                }
-                            }
-                            if (p->ops.flush_cache) {
-                                p->ops.flush_cache(dst, delta * sizeof(uint32_t));
-                            }
-                            {
-                                const uint32_t adds = pacer_swap_fg_adds(p, cur_slot, rot);
-                                *gen_buf0_out  = (adds > 0u) ? p->swap_fg_gen_buf0[cur_slot][rot] : -1;
-                                *gen_buf1_out  = (adds >= 2u) ? p->swap_fg_gen_buf1[cur_slot][rot] : -1;
-                                *real_buf_out  = p->swap_fg_real_buf[cur_slot][rot];
-                                *gen_count_out = adds;
-                                if (is_lsfg && adds == 0u) {
-                                    __atomic_fetch_add(&p->stat_lsfg_hook_adds_zero, 1u,
-                                                       __ATOMIC_RELAXED);
-                                }
-                            }
-                            pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out, *real_buf_out);
-                            __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
-                            __atomic_fetch_add(&p->stat_flip_fg_injected, 1u, __ATOMIC_RELAXED);
-                            injected = 1;
+                                /* Unexpected AGC header delta -> leave AGC's NOPs intact & fail closed */
+                                __atomic_store_n(&p->dcb_layout_bad, 1u, __ATOMIC_RELEASE);
+                                fail_code = 2u;
                             }
                         } else {
-                            /* Unexpected AGC header delta -> leave AGC's NOPs intact & fail closed */
-                            __atomic_store_n(&p->dcb_layout_bad, 1u, __ATOMIC_RELEASE);
-                            fail_code = 2u;
+                            fail_code = 3u;
                         }
                     } else {
-                        fail_code = 3u;
+                        fail_code = 1u; /* Small present DCB headroom < n + 64 */
                     }
                 } else {
-                    fail_code = 1u; /* Small present DCB headroom < n + 64 */
+                    fail_code = 4u; /* Invalid/non-standard AGC CB header pointers */
                 }
-            } else {
-                fail_code = 4u; /* Invalid/non-standard AGC CB header pointers */
-            }
-            if (!injected) {
-                if (is_lsfg) {
-                    __atomic_fetch_add(&p->stat_lsfg_hook_inline_reject, 1u, __ATOMIC_RELAXED);
+                if (!injected) {
+                    if (is_lsfg) {
+                        __atomic_fetch_add(&p->stat_lsfg_hook_inline_reject, 1u, __ATOMIC_RELAXED);
+                    }
+                    if (fail_code_out) {
+                        *fail_code_out = fail_code;
+                    }
+                    if (fail_room_out) {
+                        *fail_room_out = room_words;
+                    }
+                    pacer_note_fg_reject_rt(p, fail_code, n, room_words, cur_slot, prev_idx);
                 }
-                if (fail_code_out) {
-                    *fail_code_out = fail_code;
-                }
-                if (fail_room_out) {
-                    *fail_room_out = room_words;
-                }
-                pacer_note_fg_reject_rt(p, fail_code, n, room_words, cur_slot, prev_idx);
             }
         } else if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE)) {
             pacer_note_fg_reject_rt(p, 5u, 0u, 0u, cur_slot, prev_idx);
@@ -5736,7 +5849,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
     if (is_lsfg && !selected) {
         __atomic_fetch_add(&p->stat_lsfg_hook_no_candidate, 1u, __ATOMIC_RELAXED);
     }
-    if (injected == 1 && hold_reader_out) {
+    if (injected == 1 && hold_reader_out && !standalone_submit) {
         /* Keep swap_fg_readers held across closing agc_release_mem + last_fg_gpu_label store
          * so GPU worker cannot vkResetCommandBuffer live descriptors before label is published! */
         *hold_reader_out = 1;
@@ -6151,6 +6264,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     int       prod_locked   = 0;
     int       use_rt_append = 0;
     int       rt_append_native_marker = 0;
+    int       gta_lsfg_standalone = 0;
+    uint8_t   vo_submit_fg = 0u;
+    int8_t    vo_fg_cur_slot = -1;
+    uint8_t   vo_fg_rot = 0u;
     uint32_t  rt_room_words = 0u;
     uint32_t *pbz_flush = NULL;
     uint32_t  pbz_owner = 0u;
@@ -6177,6 +6294,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     __atomic_fetch_add(&p->stat_hooks_seen, 1u, __ATOMIC_RELAXED);
     trace_time_ns = pacer_now_ns(p);
     pacer_record_hook_fps(p, trace_time_ns);
+    swap_mode = __atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ? 1 : 0;
+    gta_lsfg_standalone = p->cfg.gta_vi_base && swap_mode &&
+        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
     if (pacer_trace_enabled(p)) {
         OptiFrameTraceEntry trace;
         memset(&trace, 0, sizeof(trace));
@@ -6220,11 +6341,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
 
     /* Optional read-only DCB Auto-Probe fallback BEFORE passthrough & BEFORE swap_fg injection
      * (sees pure game PM4 even when FG is OFF or warming up, with 1-load fast bail when idle) */
-    if (p->ops.on_flip_dcb_probe && dcb != NULL) {
+    if (p->ops.on_flip_dcb_probe && dcb != NULL && !gta_lsfg_standalone) {
         p->ops.on_flip_dcb_probe(dcb);
     }
 
-    swap_mode = __atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ? 1 : 0;
     pacer_maybe_recover_lag(p);
 
     /* Fast transparent passthrough whenever OFF, paused, stopping, no verified swapchain
@@ -6257,12 +6377,26 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
     }
 
+    /* Do not send GTA's invalid or empty DCB heads through agc_release_mem.
+     * The standalone FG path needs only 16 dwords in the game buffer for its
+     * source flush and completion marker. If those cannot be placed safely,
+     * leave this frame native and keep the old append/probe route disabled. */
+    if (gta_lsfg_standalone && !pacer_gta_standalone_has_marker_room(dcb)) {
+        pacer_drain_before_passthrough(p);
+        pacer_record_flip_order(p, buf_idx,
+                                __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE));
+        __atomic_store_n(&p->prev_game_buf, buf_idx, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&p->stat_passthrough, 1u, __ATOMIC_RELAXED);
+        pacer_lsfg_retire_claim(p, lsfg_gen);
+        return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
+    }
+
     /* A GTA LSFG append is staged by SubmitDcb, which may arrive after another
      * SetFlip. Keep that later present native while the staged marker is still
      * unclaimed, even when swap_fg_ready has already dropped and the normal
      * small-DCB classifier would be skipped. Otherwise this later frame can
      * enter inline FG while its predecessor's append is still queued. */
-    if (p->cfg.gta_vi_base && swap_mode &&
+    if (!gta_lsfg_standalone && p->cfg.gta_vi_base && swap_mode &&
         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
         __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2 &&
         __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 2u) {
@@ -6312,7 +6446,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
      *    after the game's present DCB (zero cross-thread race, 100% B8-safe!).
      * 3. A submit/DMEM failure stays permanently fail-closed. A probe address miss is retried
      *    after 120 small-DCB passthroughs because AGC can rotate the present packet allocation. */
-    if (swap_mode &&
+    if (swap_mode && !gta_lsfg_standalone &&
         __atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) &&
         p->ops.agc_cb_nop != NULL) {
         const uint32_t min_w = __atomic_load_n(&p->swap_fg_min_words, __ATOMIC_ACQUIRE);
@@ -6933,7 +7067,19 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const uint64_t gpu_done      = __atomic_load_n(&p->gpu_done_seq, __ATOMIC_ACQUIRE);
             const uint64_t gpu_in_flight = (pub >= gpu_done) ? (pub - gpu_done) : 0u;
             if (next_seq > 1u && !menu_bypass && !was_bypassed) {
-                if (use_rt_append) {
+                if (gta_lsfg_standalone) {
+                    if (p->ops.agc_submit_dcb) {
+                        inj_rc = pacer_try_inject_swap_fg_inline(
+                            p, dcb, handle, buf_idx, gpu_in_flight, cur_done, next_seq,
+                            &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count, 1,
+                            &vo_fg_cur_slot, &vo_fg_rot, &hold_fg_rdr,
+                            &inline_fail_code, &inline_fail_room);
+                        if (inj_rc == 1) {
+                            vo_submit_fg = 2u;
+                            __atomic_fetch_add(&p->vo_submit_pending, 1, __ATOMIC_SEQ_CST);
+                        }
+                    }
+                } else if (use_rt_append) {
                     __atomic_store_n(&p->rt_append_trace_frame_seq, trace_frame_seq, __ATOMIC_RELEASE);
                     inj_rc = pacer_try_stage_swap_fg_append(p, flush, handle, buf_idx, rt_room_words, 1,
                                                             gpu_in_flight, cur_done, next_seq, lbl,
@@ -6941,12 +7087,13 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 } else {
                     inj_rc = pacer_try_inject_swap_fg_inline(p, dcb, handle, buf_idx, gpu_in_flight, cur_done,
                                                              next_seq, &lsfg_gen, &gbuf, &gbuf2, &rbuf, &gen_count,
+                                                              0, NULL, NULL,
                                                              &hold_fg_rdr, &inline_fail_code, &inline_fail_room);
                     /* A varying LSFG block can be larger than the minimum size
                      * used by the early DCB probe. If inline insertion finds the
                      * exact block does not fit, recover this same claimed frame
                      * through the already verified SubmitDcb staging path. */
-                    if (inj_rc == 0 && inline_fail_code == 1u &&
+                    if (!gta_lsfg_standalone && inj_rc == 0 && inline_fail_code == 1u &&
                         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
                             (uint32_t)OPTI_FG_LSFG &&
                         __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) == 0u) {
@@ -7045,6 +7192,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 pacer_release_buf_in_use_seq(p, gbuf2, next_seq);
                 pacer_release_buf_in_use_seq(p, rbuf, next_seq);
             }
+            if (vo_submit_fg == 2u) {
+                __atomic_fetch_sub(&p->vo_submit_pending, 1, __ATOMIC_SEQ_CST);
+                vo_submit_fg = 0u;
+            }
             if (hold_fg_rdr) {
                 __atomic_fetch_sub(&p->swap_fg_readers, 1, __ATOMIC_SEQ_CST);
             }
@@ -7059,7 +7210,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                                 flip_arg, r9) : 0u);
         }
 
-        if (swap_mode && inj_rc == 1 && gbuf >= 0) {
+        if (swap_mode && inj_rc == 1 && gbuf >= 0 && !gta_lsfg_standalone) {
             __atomic_store_n(&p->last_fg_gpu_label, lbl, __ATOMIC_SEQ_CST);
         }
         if (hold_fg_rdr) {
@@ -7084,10 +7235,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
         s->fg_ts_slot     = (swap_mode && gbuf >= 0 && cur >= 0 && cur < (int32_t)OPTI_FLIP_MAX_SWAP_BUFS)
                                 ? (int8_t)cur
                                 : -1;
-        s->vo_submit_fg   = 0u;
-        s->vo_fg_cur_slot = -1;
-        s->vo_fg_rot      = 0u;
-        s->lsfg_gen       = 0u;
+        s->vo_submit_fg   = vo_submit_fg;
+        s->vo_fg_cur_slot = vo_fg_cur_slot;
+        s->vo_fg_rot      = vo_fg_rot;
+        s->lsfg_gen       = (vo_submit_fg != 0u) ? lsfg_gen : 0u;
         s->seq            = next_seq;
         s->trace_frame_seq = trace_frame_seq;
         if (gen_count > 0u) {
@@ -7106,7 +7257,9 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     if (prod_locked) {
         __atomic_store_n(&p->ring_prod_lock, 0u, __ATOMIC_RELEASE);
     }
-    pacer_lsfg_retire_claim(p, lsfg_gen);
+    if (vo_submit_fg == 0u) {
+        pacer_lsfg_retire_claim(p, lsfg_gen);
+    }
     return (uint64_t)(uintptr_t)pkt;
 }
 

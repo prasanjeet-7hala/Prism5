@@ -219,7 +219,7 @@ typedef struct OptiFlipSlot {
     uint32_t label_val;
     uint8_t  use_gpu_label;
     int8_t   fg_ts_slot;     /* Swapchain FG 100 MHz timestamp slot [0..3], or -1 if none */
-    uint8_t  vo_submit_fg;   /* 1 = Present Worker submits swap_fg via sceAgcDriverSubmitDcb */
+    uint8_t  vo_submit_fg;   /* 1 = pre-source submit; 2 = GTA post-source standalone submit */
     int8_t   vo_fg_cur_slot; /* Swapchain cur_slot [0..3] for vo_submit_fg */
     uint8_t  vo_fg_rot;      /* Rotation index [0..3] for vo_submit_fg */
     uint8_t  low_latency;
@@ -289,6 +289,7 @@ typedef struct OptiFlipPacer {
     volatile uint32_t   consec_label_timeouts; /* Consecutive GPU label timeouts (reset on completion) */
     volatile uint32_t   gpu_pending_label;     /* Unretired EOP label after a worker timeout */
     volatile uint64_t   gpu_pending_seq;       /* Queue sequence paired with gpu_pending_label */
+    volatile uint64_t   gpu_pending_label_va;  /* Label address for the unretired EOP */
     volatile int        antilag_enabled;
     volatile uint8_t    fg_low_latency;
     volatile uint32_t   fg_multiplier;
