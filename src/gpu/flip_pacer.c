@@ -7080,6 +7080,18 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     }
 
     next_seq = pub + 1u;
+    /* In GTA's valid-but-short DCB case the command buffer can be handed to
+     * SubmitDcb through a different tree than the ReleaseMem cursor. When a
+     * generated frame and staging slot are ready, use the native SetFlip
+     * return packet as the marker that the submit hook can match. */
+    if (use_rt_append && p->cfg.gta_vi_base &&
+        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
+        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2 &&
+        next_seq > 1u && swap_mode &&
+        __atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE)) {
+        rt_append_native_marker = 1;
+    }
     lbl      = __atomic_add_fetch(&p->label_counter, 1u, __ATOMIC_ACQ_REL);
 
     /* 1. Opening AGC color cache flush (event=45, ctrl=12, a=1, g=1): guarantees game_swap_va[buf_idx]

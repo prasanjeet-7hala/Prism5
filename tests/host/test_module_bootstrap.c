@@ -5136,12 +5136,15 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     const int gta_invalid_head_append = late_cursor == 19;
     const int gta_delayed_submit_ack = late_cursor == 20;
     const int gta_missing_submit_ack = late_cursor == 21;
+    const int gta_native_small_append = late_cursor == 22;
     const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers ||
                               gta_unverified_inline_append || gta_invalid_head_append ||
-                              gta_delayed_submit_ack || gta_missing_submit_ack;
+                              gta_delayed_submit_ack || gta_missing_submit_ack ||
+                              gta_native_small_append;
     if (native_cursor_return) late_cursor = 0;
     if (gta_delayed_probe || gta_missing_append_buffers || gta_unverified_inline_append ||
-        gta_invalid_head_append || gta_delayed_submit_ack || gta_missing_submit_ack) {
+        gta_invalid_head_append || gta_delayed_submit_ack || gta_missing_submit_ack ||
+        gta_native_small_append) {
         late_cursor = 0;
     }
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
@@ -5313,7 +5316,8 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         g_mock_vo.orig_calls = 0u;
     } else if (!gta_delayed_probe && !gta_missing_append_buffers &&
                !gta_unverified_inline_append && !gta_invalid_head_append &&
-               !gta_delayed_submit_ack && !gta_missing_submit_ack) {
+               !gta_delayed_submit_ack && !gta_missing_submit_ack &&
+               !gta_native_small_append) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
@@ -5490,14 +5494,20 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     cb.up = &dcb_buf[0];
     if (lazy_open) memset(&cb, 0, sizeof(cb));
     g_vrr_env.now_ns += UINT64_C(34000000);
-    if (gta_invalid_head_append) {
+    if (gta_invalid_head_append || gta_delayed_probe || gta_delayed_submit_ack ||
+        gta_missing_submit_ack || gta_native_small_append) {
         const uint32_t native_before = g_mock_vo.orig_calls;
         pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
         pbz_switch_on_flip = NULL;
-        cb.up = NULL;
+        if (gta_invalid_head_append) {
+            cb.up = NULL;
+        }
         assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) ==
                (uint64_t)(uintptr_t)(dcb_buf + 4));
         assert(g_mock_vo.orig_calls == native_before + 1u);
+        if (gta_delayed_probe || gta_delayed_submit_ack || gta_missing_submit_ack) {
+            pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+        }
     } else {
         assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 3, 0) != 0u);
     }
@@ -5518,7 +5528,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         pbz_lazy_chunk = NULL;
     }
     assert(pacer.rt_append_match_va == (uint64_t)(uintptr_t)(
-               gta_invalid_head_append ? dcb_buf + 4 : dcb_buf));
+               gta_lsfg_case ? dcb_buf + 4 : dcb_buf));
     assert(pacer.rt_append_active == 1u);
     assert(pacer.diag_fg_fallback_used == 1u);
     assert(cb.up == &dcb_buf[8]); /* Only opening 8w CB-flush in the game DCB; closing label is in appended IB1. */
@@ -5572,7 +5582,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         /* GTA can defer SubmitDcb well beyond four later presents. A different
          * live allocation is not evidence that the staged packet was recycled;
          * retain it until the exact original DCB arrives. */
-        assert(staged_match == (uint64_t)(uintptr_t)&dcb_buf[0]);
+        assert(staged_match == (uint64_t)(uintptr_t)&dcb_buf[4]);
         /* A queued append's EOP cannot complete until the game returns from
          * SetFlip and reaches SubmitDcb. Pretend the worker is live but has
          * not retired this slot: the next native SetFlip must not block in
@@ -5668,8 +5678,9 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(pacer.worker_done == pacer.pub_seq);
         g_vrr_env.deferred_append_ack_pacer = NULL;
     }
-    if (gta_delayed_probe || gta_invalid_head_append || gta_delayed_submit_ack) {
-        /* The remaining assertions cover the Wukong idle and append-failure paths. */
+    if (gta_delayed_probe || gta_invalid_head_append || gta_delayed_submit_ack ||
+        gta_native_small_append) {
+        /* These cases validate their GTA-specific append acknowledgement path. */
         goto cleanup_rt_append;
     }
 
@@ -5685,7 +5696,11 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(strncmp(fst.detail, "presenting ", 11u) == 0);
         g_vrr_env.now_ns++;
         opti_flip_pacer_get_stats(&pacer, &fst);
-        assert(strcmp(fst.detail, "waiting: no recent game or FG flips") == 0);
+        if (!gta_native_small_append) {
+            assert(strcmp(fst.detail, "waiting: no recent game or FG flips") == 0);
+        } else {
+            assert(strncmp(fst.detail, "presenting ", 11u) == 0);
+        }
         assert(fst.generated_fps == 0.0f && fst.fg_flips_presented == 1u);
         pacer.stat_hook_fps_last_ns = g_vrr_env.now_ns;
         opti_flip_pacer_get_stats(&pacer, &fst);
@@ -6905,6 +6920,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(19);
     test_small_dcb_render_thread_ib1_append(20);
     test_small_dcb_render_thread_ib1_append(21);
+    test_small_dcb_render_thread_ib1_append(22);
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);
