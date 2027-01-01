@@ -5135,12 +5135,13 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
     const int gta_unverified_inline_append = late_cursor == 18;
     const int gta_invalid_head_append = late_cursor == 19;
     const int gta_delayed_submit_ack = late_cursor == 20;
+    const int gta_missing_submit_ack = late_cursor == 21;
     const int gta_lsfg_case = gta_delayed_probe || gta_missing_append_buffers ||
                               gta_unverified_inline_append || gta_invalid_head_append ||
-                              gta_delayed_submit_ack;
+                              gta_delayed_submit_ack || gta_missing_submit_ack;
     if (native_cursor_return) late_cursor = 0;
     if (gta_delayed_probe || gta_missing_append_buffers || gta_unverified_inline_append ||
-        gta_invalid_head_append || gta_delayed_submit_ack) {
+        gta_invalid_head_append || gta_delayed_submit_ack || gta_missing_submit_ack) {
         late_cursor = 0;
     }
     const int lazy_open = late_cursor == 9 || late_cursor == 10;
@@ -5312,7 +5313,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         g_mock_vo.orig_calls = 0u;
     } else if (!gta_delayed_probe && !gta_missing_append_buffers &&
                !gta_unverified_inline_append && !gta_invalid_head_append &&
-               !gta_delayed_submit_ack) {
+               !gta_delayed_submit_ack && !gta_missing_submit_ack) {
         /* PBZ: four missed menu probes, invalid boundary, then a confirmed game DCB. */
         pacer.cfg.pbz_base = 1u;
         cb.up = dcb_buf;
@@ -5326,7 +5327,7 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         assert(g_mock_vo.orig_calls == 6u && !pacer.pub_seq);
         g_mock_vo.orig_calls = 0u;
     }
-    if (late_cursor && late_cursor != 4 && !gta_delayed_submit_ack) {
+    if (late_cursor && late_cursor != 4 && !gta_delayed_submit_ack && !gta_missing_submit_ack) {
         /* PBZ rc=4/probes=0: native callback may create a valid cursor. Reject
          * an end pointer, accept only an aligned packet inside the written range. */
         pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
@@ -5593,6 +5594,20 @@ static OPTI_TEST_NOINLINE void test_small_dcb_render_thread_ib1_append(int late_
         }
         pacer.worker_spawned = 0u;
         assert(g_mock_vo.orig_calls == native_calls + 8u);
+    }
+
+    if (gta_missing_submit_ack) {
+        const uint32_t unsubmitted_label = pacer.last_fg_gpu_label;
+        const uint64_t wait_start = g_vrr_env.now_ns;
+        assert(unsubmitted_label != 0u && pacer.rt_append_match_va != 0u);
+        g_vrr_env.gpu_label = unsubmitted_label - 1u;
+        assert(opti_flip_pacer_step_worker(&pacer) == 1);
+        assert(g_vrr_env.now_ns - wait_start >= UINT64_C(500000000));
+        assert(pacer.rt_rejected_label == unsubmitted_label);
+        assert(pacer.rt_append_match_va == 0u && pacer.rt_append_state == 0u);
+        assert(pacer.stat_label_timeouts == 0u && pacer.gpu_pending_label == 0u &&
+               pacer.gpu_fault_paused == 0u && pacer.worker_done == pacer.pub_seq);
+        goto cleanup_rt_append;
     }
 
     /* Same-thread SubmitDcb appends the FG block plus a closing 17-word EOP barrier. */
@@ -6876,6 +6891,7 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(18);
     test_small_dcb_render_thread_ib1_append(19);
     test_small_dcb_render_thread_ib1_append(20);
+    test_small_dcb_render_thread_ib1_append(21);
     test_small_dcb_render_thread_ib1_append(1);
     test_small_dcb_render_thread_ib1_append(2);
     test_small_dcb_render_thread_ib1_append(3);

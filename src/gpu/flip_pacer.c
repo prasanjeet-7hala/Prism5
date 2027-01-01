@@ -3452,6 +3452,21 @@ static int pacer_wait_gpu_label_at(OptiFlipPacer *p,
         if (append_ack_timed_out ||
             ((append_slot < 0 || append_submitted) && now > t_start &&
              (now - t_start) >= OPTI_PACER_LABEL_TIMEOUT)) {
+            /* The game never submitted this staged IB1. Its label cannot
+             * complete on the GPU, so do not count it as a GPU fault or
+             * retain it as a pending GPU EOP. Claim the still-unsubmitted
+             * marker before allowing its buffers to be reused. If SubmitDcb
+             * already claimed it, keep the existing fault path instead. */
+            if (append_ack_timed_out && append_slot >= 0 &&
+                __atomic_load_n(&p->vo_submit_slot_lbl[append_slot], __ATOMIC_ACQUIRE) == target_lbl &&
+                __atomic_load_n(&p->rt_append_ib_va, __ATOMIC_ACQUIRE) ==
+                    (uint64_t)(uintptr_t)p->vo_submit_va[append_slot] &&
+                pacer_cancel_unclaimed_rt_append(p)) {
+                uint8_t expected = 2u;
+                (void)__atomic_compare_exchange_n(&p->rt_append_state, &expected, 0u, 0,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                return 1;
+            }
             const uint32_t cto =
                 __atomic_fetch_add(&p->consec_label_timeouts, 1u, __ATOMIC_ACQ_REL) + 1u;
             __atomic_fetch_add(&p->stat_label_timeouts, 1u, __ATOMIC_RELAXED);
