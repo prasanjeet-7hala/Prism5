@@ -5728,6 +5728,7 @@ static void test_fg_append_match_nonchain_nested_ib(void) {
     static uint32_t root[8];
     static uint32_t branch[320];
     static uint32_t child[80][8];
+    static uint32_t staged_fg[16];
     OptiAdapterContext actx;
     OptiConfig acfg;
     OptiAgcSubmitDesc desc;
@@ -5759,9 +5760,17 @@ static void test_fg_append_match_nonchain_nested_ib(void) {
     root[1] = (uint32_t)((uintptr_t)branch & UINT32_C(0xFFFFFFFC));
     root[2] = (uint32_t)(((uint64_t)(uintptr_t)branch >> 32) & UINT64_C(0xFFFF));
     root[3] = (uint32_t)(sizeof(branch) / sizeof(branch[0]));
+    pacer.cfg.gta_vi_base = 1u;
+    pacer.swap_fg_built_mode = (uint32_t)OPTI_FG_LSFG;
+    pacer.fg_multiplier = (uint32_t)OPTI_FG_MULT_X2;
     pacer.rt_append_state = 1u;
     pacer.rt_append_active = 1u;
     pacer.rt_append_probe_va = (uint64_t)(uintptr_t)child[79];
+    pacer.rt_append_probe_vas[0] = (uint64_t)(uintptr_t)child[79];
+    pacer.rt_append_probes = 1u;
+    pacer.rt_append_match_va = (uint64_t)(uintptr_t)child[79];
+    pacer.rt_append_ib_va = (uint64_t)(uintptr_t)staged_fg;
+    pacer.rt_append_ib_words = (uint32_t)(sizeof(staged_fg) / sizeof(staged_fg[0]));
 
     opti_adapter_reset_registry();
     opti_adapter_register_builtins();
@@ -5782,7 +5791,11 @@ static void test_fg_append_match_nonchain_nested_ib(void) {
     desc._pad = 0u;
     assert(((Submit6Fn)(uintptr_t)s16_got)((uint64_t)(uintptr_t)&desc,
                                           0u, 0u, 0u, 0u, 0u) == 0);
-    assert(g_rtapp_sub.calls == 1u);
+    assert(g_rtapp_sub.calls == 2u);
+    assert(g_rtapp_sub.vas[0] == (uint64_t)(uintptr_t)root);
+    assert(g_rtapp_sub.vas[1] == (uint64_t)(uintptr_t)staged_fg &&
+           g_rtapp_sub.wcs[1] == (uint32_t)(sizeof(staged_fg) / sizeof(staged_fg[0])));
+    assert(pacer.rt_append_match_va == 0u);
     assert(pacer.rt_append_state == 2u && pacer.rt_append_need_bufs == 1u &&
            pacer.rt_append_active == 0u);
 

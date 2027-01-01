@@ -8481,7 +8481,13 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
         }
         /* A non-staging DCB may still be the active game's probe candidate. */
     }
-    if (!__atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE)) {
+    st = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
+    /* State 1 is the live probe. State 2 is the confirmed marker waiting for
+     * SubmitDcb to return the staged IB descriptor. Confirmation deliberately
+     * clears rt_append_active, so gating both states on that flag makes the
+     * state-2 append branch unreachable and drops the generated frame. */
+    if ((st != 1u && st != 2u) ||
+        (st == 1u && !__atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE))) {
         return -1;
     }
     if (dcb_va == 0u || dcb_words == 0u || dcb_words > (1u << 20)) {
@@ -8491,7 +8497,6 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
     if (dcb_end < dcb_va) {
         return 0;
     }
-    st = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
     if (st == 1u) {
         uint64_t probe_va = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
         const int gta_probe = p->cfg.gta_vi_base != 0u &&

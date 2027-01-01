@@ -9915,6 +9915,40 @@ static int opti_probe_fg_append_match_tree(uint64_t              va,
     return 0;
 }
 
+/* The pacer callback is deliberately two-phase. Its first positive probe can
+ * return -1 after moving the append state from "searching" to "confirmed".
+ * Walk the same submitted tree once more so the callback can resolve the
+ * staged IB against the confirmed SetFlip marker and return its descriptor.
+ * Without this retry the caller submits the game DCB, skips the FG IB, and
+ * leaves the worker waiting for an EOP that was never queued. */
+static int opti_probe_fg_append_match_for_submit(uint64_t              va,
+                                                 uint32_t              wc,
+                                                 OptiFgSubmitAppendFn  app_cb,
+                                                 void                 *app_user,
+                                                 uint64_t             *app_va_out,
+                                                 uint32_t             *app_wc_out) {
+    int rc;
+    if (!app_va_out || !app_wc_out) {
+        return 0;
+    }
+    *app_va_out = 0u;
+    *app_wc_out = 0u;
+    rc = opti_probe_fg_append_match_tree(va, wc, app_cb, app_user,
+                                         app_va_out, app_wc_out);
+    if (rc < 0) {
+        *app_va_out = 0u;
+        *app_wc_out = 0u;
+        rc = opti_probe_fg_append_match_tree(va, wc, app_cb, app_user,
+                                             app_va_out, app_wc_out);
+    }
+    if (rc == 1 && *app_va_out != 0u && *app_wc_out > 0u) {
+        return 1;
+    }
+    *app_va_out = 0u;
+    *app_wc_out = 0u;
+    return (rc < 0) ? -1 : 0;
+}
+
 static int opti_probe_extract_single_dcb_fast(uint64_t  a0,
                                               uint64_t  a1,
                                               uint64_t  a2,
@@ -10467,7 +10501,8 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
             memcpy(&wp, (const void *)(uintptr_t)(ptrs_va + (uint64_t)di * sizeof(uint64_t)), sizeof(wp));
             memcpy(&sz, (const void *)(uintptr_t)(sizes_va + (uint64_t)di * sizeof(uint32_t)), sizeof(sz));
             wc = is_bytes ? (sz >> 2) : sz;
-            m  = opti_probe_fg_append_match_tree(wp, wc, app_cb, app_user, app_va_out, app_wc_out);
+            m  = opti_probe_fg_append_match_for_submit(wp, wc, app_cb, app_user,
+                                                       app_va_out, app_wc_out);
             if (m == 1) {
                 *lay_out       = lay;
                 *is_bytes_out  = is_bytes;
@@ -10492,7 +10527,8 @@ static int opti_probe_scan_multi_fg_append(uint64_t              a0,
             int            m;
             memcpy(&wp, (const void *)(uintptr_t)ea, sizeof(wp));
             memcpy(&wc, (const void *)(uintptr_t)(ea + 8u), sizeof(wc));
-            m = opti_probe_fg_append_match_tree(wp, wc, app_cb, app_user, app_va_out, app_wc_out);
+            m = opti_probe_fg_append_match_for_submit(wp, wc, app_cb, app_user,
+                                                      app_va_out, app_wc_out);
             if (m == 1) {
                 *lay_out       = lay;
                 *is_bytes_out  = 0u;
@@ -10559,8 +10595,8 @@ static int64_t opti_probe_submit_dcb_common(uint64_t orig_fn,
             opti_mem_vma_epoch_begin();
             if (opti_probe_extract_single_dcb_fast(a0, a1, a2, &app_lay, &app_is_b, &dcb_va, &dcb_wc)) {
                 extract_ok = 1;
-                match_rc = opti_probe_fg_append_match_tree(dcb_va, dcb_wc, app_cb, app_user,
-                                                           &app_va, &app_wc);
+                match_rc = opti_probe_fg_append_match_for_submit(dcb_va, dcb_wc, app_cb, app_user,
+                                                                 &app_va, &app_wc);
                 if (match_rc == 1 &&
                     app_va != 0u && app_wc > 0u) {
                     do_append = 1;
@@ -10823,8 +10859,8 @@ static int64_t opti_probe_submit_command_buffer_common(uint64_t orig_fn,
             opti_mem_readable_span(a1, sizeof(desc)) >= sizeof(desc)) {
             memcpy(&desc, (const void *)(uintptr_t)a1, sizeof(desc));
             if (desc.words && desc.word_count == dcb_wc &&
-                opti_probe_fg_append_match_tree((uint64_t)(uintptr_t)desc.words, dcb_wc,
-                                                app_cb, app_user, &app_va, &app_wc) == 1 &&
+                opti_probe_fg_append_match_for_submit((uint64_t)(uintptr_t)desc.words, dcb_wc,
+                                                      app_cb, app_user, &app_va, &app_wc) == 1 &&
                 app_va != 0u && app_wc > 0u) {
                 do_append = 1;
             }
