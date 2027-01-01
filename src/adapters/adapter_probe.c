@@ -9823,7 +9823,7 @@ static int opti_probe_fg_append_match_tree(uint64_t              va,
     r = app_cb(app_user, stack[0].va, stack[0].wc,
                app_va_out, app_wc_out);
     if (r != 0) {
-        return (r > 0) ? 1 : -1;
+        return (r > 0) ? 1 : r;
     }
 
     while (depth != 0u && total_words < 65536u) {
@@ -9904,7 +9904,7 @@ static int opti_probe_fg_append_match_tree(uint64_t              va,
                 child->chain_end = 0u;
                 r = app_cb(app_user, child_va, child_wc, app_va_out, app_wc_out);
                 if (r != 0) {
-                    return (r > 0) ? 1 : -1;
+                    return (r > 0) ? 1 : r;
                 }
             }
             continue;
@@ -9916,7 +9916,7 @@ static int opti_probe_fg_append_match_tree(uint64_t              va,
 }
 
 /* The pacer callback is deliberately two-phase. Its first positive probe can
- * return -1 after moving the append state from "searching" to "confirmed".
+ * return -2 after moving the append state from "searching" to "confirmed".
  * Walk the same submitted tree once more so the callback can resolve the
  * staged IB against the confirmed SetFlip marker and return its descriptor.
  * Without this retry the caller submits the game DCB, skips the FG IB, and
@@ -9935,7 +9935,7 @@ static int opti_probe_fg_append_match_for_submit(uint64_t              va,
     *app_wc_out = 0u;
     rc = opti_probe_fg_append_match_tree(va, wc, app_cb, app_user,
                                          app_va_out, app_wc_out);
-    if (rc < 0) {
+    if (rc == -2) {
         *app_va_out = 0u;
         *app_wc_out = 0u;
         rc = opti_probe_fg_append_match_tree(va, wc, app_cb, app_user,

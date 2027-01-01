@@ -8545,7 +8545,7 @@ int opti_flip_pacer_on_submit_dcb_rt(void     *user,
             pacer_trace_submit_dcb(p,
                                    __atomic_load_n(&p->rt_append_trace_frame_seq, __ATOMIC_ACQUIRE),
                                    dcb_va, dcb_words, probe_va, 0u, 0u, 1u, 2u, 1u);
-            return -1;
+            return -2; /* Revisit this exact DCB tree after the state transition. */
         }
         {
             const uint32_t miss_i = __atomic_fetch_add(&p->rt_append_trace_submit_misses, 1u,

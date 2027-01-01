@@ -476,7 +476,9 @@ const OptiAdapter *opti_adapter_get_active(void);
 
 /* Live read-only Auto-Probe capture feed & ready-to-save .ini generator (adapter_probe.c) */
 /* With both output pointers NULL, dcb_words==0 reports submit failure and
- * dcb_words>0 acknowledges that dcb_va was accepted by the AGC queue. */
+ * dcb_words>0 acknowledges that dcb_va was accepted by the AGC queue. Return
+ * -2 only when the callback changed a probe to confirmed and asks the adapter
+ * to revisit this same DCB tree once. Other negative results stop the scan. */
 typedef int (*OptiFgSubmitAppendFn)(void     *user,
                                     uint64_t  dcb_va,
                                     uint32_t  dcb_words,

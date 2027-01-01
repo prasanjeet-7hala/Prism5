@@ -5901,7 +5901,7 @@ static OPTI_TEST_NOINLINE void test_pbz_base_lsfg_large_empty_present(void) {
             assert(pacer.rt_append_state == 1u && pacer.rt_append_probes == 1u);
             assert(pacer.pub_seq == 0u);
             assert(opti_flip_pacer_on_submit_dcb_rt(&pacer, (uint64_t)(uintptr_t)dcb_buf,
-                                                    120u, NULL, NULL) == -1);
+                                                    120u, NULL, NULL) == -2);
             assert(pacer.rt_append_state == 2u && pacer.rt_append_need_bufs == 1u);
             assert(opti_flip_pacer_step_worker(&pacer) == 0);
             assert(pacer.vo_submit_ready == 1u);
