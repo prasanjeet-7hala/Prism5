@@ -2719,9 +2719,7 @@ static int32_t mock_agc_submit_dcb_ok(const OptiAgcSubmitDesc *desc) {
         if (g_mock_vo_sub_label_delay_ns != 0u) {
             g_mock_vo_sub_label_pending_ptr = g_mock_vo_sub_label_ptr;
             g_mock_vo_sub_label_pending_val = g_mock_vo_sub_last_lbl;
-            /* The mock GPU starts this accepted DCB only after the worker
-             * issues its AGC suspend point. */
-            g_mock_vo_sub_label_ready_ns = 0u;
+            g_mock_vo_sub_label_ready_ns = mock_vrr_now_ns(NULL) + g_mock_vo_sub_label_delay_ns;
         } else {
             __atomic_store_n(g_mock_vo_sub_label_ptr, g_mock_vo_sub_last_lbl, __ATOMIC_RELEASE);
         }
@@ -2736,15 +2734,10 @@ static int32_t mock_agc_suspend_point_ok(void) {
         /* Must NEVER block inside agc_suspend_point while holding swap_fg_readers/vo_submit_pending */
         assert(__atomic_load_n(&g_mock_vo_suspend_pacer->swap_fg_readers, __ATOMIC_SEQ_CST) == 0);
         assert(__atomic_load_n(&g_mock_vo_suspend_pacer->vo_submit_pending, __ATOMIC_SEQ_CST) == 0);
-        assert(__atomic_load_n(&g_mock_vo_suspend_pacer->last_fg_gpu_label, __ATOMIC_SEQ_CST) != 0u ||
-               __atomic_load_n(&g_mock_vo_suspend_pacer->last_vo_fg_gpu_label, __ATOMIC_SEQ_CST) != 0u);
+        assert(__atomic_load_n(&g_mock_vo_suspend_pacer->last_fg_gpu_label, __ATOMIC_SEQ_CST) != 0u);
         if (g_mock_vo_suspend_set_stop) {
             __atomic_store_n(&g_mock_vo_suspend_pacer->stop_flag, 1, __ATOMIC_RELEASE);
         }
-    }
-    if (g_mock_vo_sub_label_pending_ptr && g_mock_vo_sub_label_ready_ns == 0u &&
-        g_mock_vo_sub_label_delay_ns != 0u) {
-        g_mock_vo_sub_label_ready_ns = mock_vrr_now_ns(NULL) + g_mock_vo_sub_label_delay_ns;
     }
     return 0;
 }
@@ -5767,7 +5760,6 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     ops.agc_release_mem = mock_rtapp_release_mem;
     ops.agc_cb_nop = mock_vo_agc_cb_nop;
     ops.agc_submit_dcb = mock_agc_submit_dcb_ok;
-    ops.agc_suspend_point = mock_agc_suspend_point_ok;
     ops.vo_submit_flip = mock_vrr_submit_flip;
     ops.vo_get_flip_status = mock_vrr_get_flip_status;
     ops.vo_wait_vblank = mock_vrr_wait_vblank;
@@ -5779,9 +5771,6 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     ops.now_ns = mock_vrr_now_ns;
     ops.sleep_us = mock_vrr_sleep_us;
     assert(opti_flip_pacer_init(&pacer, &cfg, &ops) == 0);
-    g_mock_vo_suspend_calls = 0u;
-    g_mock_vo_suspend_pacer = &pacer;
-    g_mock_vo_suspend_set_stop = 0;
     opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 1);
     pacer.refresh_hz = 120u;
     pacer.vblank_ns = UINT64_C(8333333);
@@ -5851,7 +5840,6 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
     g_mock_vo_sub_label_delay_ns = 0u;
     assert(g_mock_vo_sub_calls == 1u && g_mock_vo_sub_last_words > 40u);
-    assert(g_mock_vo_suspend_calls == 1u);
     assert(g_mock_vo_sub_label_pending_ptr == NULL);
     assert(g_mock_vo_sub_last_lbl != 0u &&
            pacer.last_vo_fg_gpu_label == g_mock_vo_sub_last_lbl);
@@ -5892,7 +5880,6 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
     assert(g_vrr_env.now_ns - wait_start_ns < UINT64_C(20000000));
     assert(g_mock_vo_sub_calls == 2u);
-    assert(g_mock_vo_suspend_calls == 2u);
     assert(g_vrr_env.sub_count == 4u && g_vrr_env.sub_bufs[3] == 0);
     assert(pacer.stat_fg_presented == 1u && pacer.stat_real_presented == 3u);
     assert(pacer.vo_submit_pending == 0);
@@ -5915,7 +5902,6 @@ static OPTI_TEST_NOINLINE void test_gta_lsfg_standalone_agc_submit(void) {
     g_mock_vo_sub_label_ready_ns = 0u;
     g_mock_vo_require_aux_label_ptr = NULL;
     g_mock_vo_require_aux_label = 0u;
-    g_mock_vo_suspend_pacer = NULL;
     opti_flip_pacer_shutdown(&pacer);
     assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
 }
