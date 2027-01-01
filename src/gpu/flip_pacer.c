@@ -3321,7 +3321,11 @@ static void pacer_vo_submit_swap_fg_worker(OptiFlipPacer *p,
         __atomic_fetch_add(&p->stat_flip_fg_injected, 1u, __ATOMIC_RELAXED);
         slot->lsfg_gen = 0u;
         pacer_lsfg_retire_claim(p, lsfg_gen);
-        if (!p->cfg.flip_is_agc_dcb && p->ops.agc_suspend_point) {
+        /* An AGC title may still use this worker-owned standalone DCB path
+         * for generated frames.  The game cannot suspend-point a DCB it did
+         * not submit itself, so kick our accepted submission here.  Keep the
+         * inline/native AGC path unchanged. */
+        if ((!p->cfg.flip_is_agc_dcb || is_aux_label) && p->ops.agc_suspend_point) {
             (void)p->ops.agc_suspend_point();
         }
         return;
