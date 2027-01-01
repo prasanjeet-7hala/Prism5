@@ -6348,9 +6348,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     trace_time_ns = pacer_now_ns(p);
     pacer_record_hook_fps(p, trace_time_ns);
     swap_mode = __atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ? 1 : 0;
-    gta_lsfg_standalone = p->cfg.gta_vi_base && swap_mode &&
-        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG &&
-        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+    /* Keep GTA LSFG on the game-owned SetFlip/SubmitDcb route, which has prior
+     * console evidence of generated submits. The latest standalone run
+     * reported no generated submits and ended with an eboot FPU trap after a
+     * worker-thread suspend point was added. That trace cannot prove causality,
+     * so do not select the standalone route until its kick context is verified. */
+    gta_lsfg_standalone = 0;
     if (pacer_trace_enabled(p)) {
         OptiFrameTraceEntry trace;
         memset(&trace, 0, sizeof(trace));
